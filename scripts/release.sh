@@ -49,6 +49,12 @@ if otool -L "$app/Contents/MacOS/$app_name" | grep -q "/opt/homebrew\|/usr/local
     exit 1
 fi
 
+# A release runs on both Apple Silicon and Intel Macs.
+for arch in arm64 x86_64; do
+    lipo "$app/Contents/MacOS/$app_name" -verify_arch "$arch" \
+        || { echo "The app was not built for $arch." >&2; exit 1; }
+done
+
 ditto -c -k --sequesterRsrc --keepParent "$app" "$zip"
 
 # The disk image: the app beside a shortcut to Applications, to drag one onto the other.

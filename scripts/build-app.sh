@@ -14,16 +14,23 @@ app="$build_dir/$app_name.app"
 # Bundle FreeRDP into the app unless Homebrew's is being used instead. build-deps.sh returns
 # at once when what it builds is already there and current.
 if [[ -n "${ERGORDP_USE_HOMEBREW_FREERDP:-}" && ! -e vendor/prefix && -d /opt/homebrew/opt/freerdp ]]; then
-    echo "Using Homebrew's FreeRDP: this build only runs where it is installed."
+    echo "Using Homebrew's FreeRDP: this build only runs on this kind of Mac, and where it is installed."
+    archs=("$(uname -m)")
 else
     ./scripts/build-deps.sh
+    # A universal app: one for Apple Silicon, one for Intel, joined below.
+    archs=(arm64 x86_64)
 fi
 
-swift build -c release --product ErgoRDP
+binaries=()
+for arch in $archs; do
+    swift build -c release --arch "$arch" --product ErgoRDP
+    binaries+=(".build/$arch-apple-macosx/release/ErgoRDP")
+done
 
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Frameworks"
-cp ".build/release/ErgoRDP" "$app/Contents/MacOS/$app_name"
+lipo -create "${binaries[@]}" -output "$app/Contents/MacOS/$app_name"
 # Drop the debugging entries, which name every source file by its full path on this machine.
 strip -S "$app/Contents/MacOS/$app_name" 2>/dev/null
 cp Resources/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
@@ -35,9 +42,9 @@ if [[ -f vendor/prefix/lib/libfreerdp3.a ]]; then
     cp vendor/src/openssl-*/LICENSE.txt "$app/Contents/Resources/OpenSSL-LICENSE.txt"
 fi
 
-# The updater. Copied for Apple Silicon only, which drops the Intel half.
+# The updater, which comes built for both kinds of Mac.
 sparkle=".build/artifacts/sparkle/Sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework"
-ditto --arch arm64 "$sparkle" "$app/Contents/Frameworks/Sparkle.framework"
+ditto "$sparkle" "$app/Contents/Frameworks/Sparkle.framework"
 
 # Only a numbered version updates itself. A development build (0.0.0) would otherwise be
 # offered every release as an "update", replacing newer code with older.

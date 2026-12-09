@@ -5,14 +5,14 @@
 <h1 align="center">ErgoRDP</h1>
 
 <p align="center">
-  A native remote desktop manager for Apple Silicon Macs, for people who keep<br>
-  a long list of Windows machines and miss the way RDCMan organises them.
+  A native remote desktop manager for the Mac, for people who keep a long<br>
+  list of Windows machines and miss the way RDCMan organises them.
 </p>
 
 <p align="center">
   <a href="https://github.com/SuperFastMart/ErgoRDP/releases/latest"><img src="https://img.shields.io/github/v/release/SuperFastMart/ErgoRDP?label=release" alt="Latest release"></a>
   <img src="https://img.shields.io/badge/macOS-14%2B-informational" alt="macOS 14 or later">
-  <img src="https://img.shields.io/badge/Apple%20Silicon-only-informational" alt="Apple Silicon only">
+  <img src="https://img.shields.io/badge/Apple%20Silicon%20%26%20Intel-universal-informational" alt="Runs on Apple Silicon and Intel Macs">
   <a href="LICENSE"><img src="https://img.shields.io/github/license/SuperFastMart/ErgoRDP" alt="MIT licence"></a>
 </p>
 
@@ -64,8 +64,8 @@ edges. [Report what breaks.](https://github.com/SuperFastMart/ErgoRDP/issues)
 
 ## Install
 
-You need an Apple Silicon Mac (Intel Macs are not supported) running macOS 14
-or later.
+You need a Mac running macOS 14 (Sonoma) or later. The same download runs on
+Apple Silicon and Intel Macs.
 
 1. Download the newest `ErgoRDP-x.y.z.dmg` from
    [Releases](https://github.com/SuperFastMart/ErgoRDP/releases).
