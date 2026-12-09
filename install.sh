@@ -17,7 +17,7 @@ main() {
     # What a genuine build is signed with (see RELEASING.md).
     requirement='identifier "io.github.superfastmart.ergordp" and certificate leaf = H"0c91e76e857dbc26a351a0894316b004de1a3fc3"'
     # Older genuine builds are refused, so nobody can be handed one with a known weakness.
-    oldest_allowed="0.1.0"
+    oldest_allowed="0.1.2"
     destination="${ERGORDP_INSTALL_DIR:-/Applications}"
 
     [ "$(uname -s)" = "Darwin" ] || { echo "ErgoRDP is a Mac app." >&2; exit 1; }
