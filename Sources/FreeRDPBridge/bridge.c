@@ -15,6 +15,7 @@
 #include <freerdp/client.h>
 #include <freerdp/client/channels.h>
 #include <freerdp/client/cliprdr.h>
+#include <freerdp/client/client_cliprdr_file.h>
 #include <freerdp/client/cmdline.h>
 #include <freerdp/client/disp.h>
 #include <freerdp/channels/channels.h>
@@ -22,6 +23,9 @@
 #include <freerdp/channels/disp.h>
 #include <freerdp/codec/color.h>
 #include <freerdp/error.h>
+#include <freerdp/utils/cliprdr_utils.h>
+#include <winpr/clipboard.h>
+#include <winpr/synch.h>
 #include <freerdp/gdi/gdi.h>
 #include <freerdp/graphics.h>
 #include <freerdp/input.h>
@@ -54,6 +58,24 @@ struct ErgoRDPSession {
     bool displayReady;
     CliprdrClientContext* clipboard;
     char* localClipboard;         // UTF-8 text the local clipboard holds, or NULL
+    char* localFiles;             // the files it holds, as a text/uri-list, or NULL
+    UINT32 serverFileFormat;      // the server's id for its file list, 0 when it offers no files
+    UINT32 awaited[8];            // formats asked of the server whose answers are still to come
+    int awaitedCount;
+    BYTE* remoteFileList;         // the server's file list as it sent it
+    size_t remoteFileListSize;
+    bool filesClosing;
+
+    // File copy and paste. All NULL/0 unless the session was started with it switched on.
+    // FreeRDP's helper does the transfers; `fileLock` keeps the main thread out of it while the
+    // channel is being torn down, and `clipLock` serialises the short calls into it.
+    CliprdrFileContext* file;
+    bool fileAttached;            // the helper is attached to the clipboard channel
+    wClipboard* converter;        // turns a list of local paths into Windows file descriptors
+    UINT32 localFileFormat;       // our id for "FileGroupDescriptorW"
+    HANDLE fileListArrived;
+    pthread_mutex_t fileLock;
+    pthread_mutex_t clipLock;
 };
 
 typedef struct {
@@ -184,29 +206,87 @@ static BOOL pointer_set_position(rdpContext* context, UINT32 x, UINT32 y) {
     return TRUE;
 }
 
-// MARK: - Clipboard (plain text)
+// MARK: - Clipboard (text, and files when switched on)
 
-// Tells the server which formats the local clipboard can supply: text, or nothing.
-static UINT clipboard_announce(ErgoRDPSession* session, CliprdrClientContext* clipboard, bool hasText) {
-    CLIPRDR_FORMAT format = { 0 };
-    format.formatId = CF_UNICODETEXT;
+static const char* const kFileListFormat = "FileGroupDescriptorW";
+
+// With file copy and paste on, FreeRDP's helper keeps the channel's `custom` pointer for
+// itself, so the session is found through this small table instead.
+static pthread_mutex_t clipboardOwnersLock = PTHREAD_MUTEX_INITIALIZER;
+static struct { CliprdrClientContext* clipboard; ErgoRDPSession* session; } clipboardOwners[256];
+
+static void clipboard_owner_set(CliprdrClientContext* clipboard, ErgoRDPSession* session) {
+    pthread_mutex_lock(&clipboardOwnersLock);
+    size_t free_slot = SIZE_MAX;
+    for (size_t i = 0; i < ARRAYSIZE(clipboardOwners); i++) {
+        if (clipboardOwners[i].clipboard == clipboard) { free_slot = i; break; }
+        if (!clipboardOwners[i].clipboard && free_slot == SIZE_MAX) free_slot = i;
+    }
+    if (free_slot != SIZE_MAX) {
+        clipboardOwners[free_slot].clipboard = session ? clipboard : NULL;
+        clipboardOwners[free_slot].session = session;
+    }
+    pthread_mutex_unlock(&clipboardOwnersLock);
+}
+
+static ErgoRDPSession* clipboard_owner(CliprdrClientContext* clipboard) {
+    ErgoRDPSession* session = NULL;
+    pthread_mutex_lock(&clipboardOwnersLock);
+    for (size_t i = 0; i < ARRAYSIZE(clipboardOwners); i++) {
+        if (clipboardOwners[i].clipboard == clipboard) { session = clipboardOwners[i].session; break; }
+    }
+    pthread_mutex_unlock(&clipboardOwnersLock);
+    return session;
+}
+
+// Asks the server for the data in one of its formats, remembering which, because the answer
+// does not say.
+static UINT clipboard_request(ErgoRDPSession* session, CliprdrClientContext* clipboard, UINT32 format) {
+    pthread_mutex_lock(&session->lock);
+    if (session->awaitedCount < (int)ARRAYSIZE(session->awaited)) session->awaited[session->awaitedCount++] = format;
+    pthread_mutex_unlock(&session->lock);
+    CLIPRDR_FORMAT_DATA_REQUEST request = { 0 };
+    request.common.msgType = CB_FORMAT_DATA_REQUEST;
+    request.common.dataLen = 4;
+    request.requestedFormatId = format;
+    return clipboard->ClientFormatDataRequest(clipboard, &request);
+}
+
+// Tells the server which formats the local clipboard can supply: text, files, both or nothing.
+static UINT clipboard_announce(ErgoRDPSession* session, CliprdrClientContext* clipboard, bool hasText, bool hasFiles) {
+    CLIPRDR_FORMAT formats[2] = { 0 };
+    UINT32 count = 0;
+    if (hasText) formats[count++].formatId = CF_UNICODETEXT;
+    if (session->fileAttached) {
+        if (hasFiles) {
+            formats[count].formatId = session->localFileFormat;
+            formats[count++].formatName = (char*)kFileListFormat;
+        }
+        // The local clipboard changed, so whatever either side offered before is void.
+        pthread_mutex_lock(&session->clipLock);
+        (void)cliprdr_file_context_clear(session->file);
+        (void)cliprdr_file_context_notify_new_client_format_list(session->file);
+        pthread_mutex_unlock(&session->clipLock);
+    }
     CLIPRDR_FORMAT_LIST list = { 0 };
     list.common.msgType = CB_FORMAT_LIST;
-    list.numFormats = hasText ? 1 : 0;
-    list.formats = hasText ? &format : NULL;
-    (void)session;
+    list.numFormats = count;
+    list.formats = count ? formats : NULL;
     return clipboard->ClientFormatList(clipboard, &list);
 }
 
 static UINT clipboard_monitor_ready(CliprdrClientContext* clipboard, const CLIPRDR_MONITOR_READY* ready) {
     (void)ready;
-    ErgoRDPSession* session = clipboard->custom;
+    ErgoRDPSession* session = clipboard_owner(clipboard);
+    if (!session) return CHANNEL_RC_OK;
 
     CLIPRDR_GENERAL_CAPABILITY_SET general = { 0 };
     general.capabilitySetType = CB_CAPSTYPE_GENERAL;
     general.capabilitySetLength = CB_CAPSTYPE_GENERAL_LEN;
     general.version = CB_CAPS_VERSION_2;
     general.generalFlags = CB_USE_LONG_FORMAT_NAMES;
+    // Files are only offered when the server said it can stream them.
+    if (session->fileAttached) general.generalFlags |= cliprdr_file_context_current_flags(session->file);
     CLIPRDR_CAPABILITIES capabilities = { 0 };
     capabilities.cCapabilitiesSets = 1;
     capabilities.capabilitySets = (CLIPRDR_CAPABILITY_SET*)&general;
@@ -215,33 +295,65 @@ static UINT clipboard_monitor_ready(CliprdrClientContext* clipboard, const CLIPR
 
     pthread_mutex_lock(&session->lock);
     bool hasText = session->localClipboard != NULL;
+    bool hasFiles = session->localFiles != NULL;
     pthread_mutex_unlock(&session->lock);
-    return clipboard_announce(session, clipboard, hasText);
+    return clipboard_announce(session, clipboard, hasText, hasFiles);
 }
 
 static UINT clipboard_server_capabilities(CliprdrClientContext* clipboard, const CLIPRDR_CAPABILITIES* capabilities) {
-    (void)clipboard; (void)capabilities;
+    ErgoRDPSession* session = clipboard_owner(clipboard);
+    if (!session || !session->fileAttached) return CHANNEL_RC_OK;
+
+    UINT32 flags = 0;
+    const BYTE* next = (const BYTE*)capabilities->capabilitySets;
+    for (UINT32 i = 0; next && i < capabilities->cCapabilitiesSets; i++) {
+        const CLIPRDR_CAPABILITY_SET* set = (const CLIPRDR_CAPABILITY_SET*)next;
+        if (set->capabilitySetType == CB_CAPSTYPE_GENERAL) {
+            flags = ((const CLIPRDR_GENERAL_CAPABILITY_SET*)set)->generalFlags;
+        }
+        if (set->capabilitySetLength == 0) break;
+        next += set->capabilitySetLength;
+    }
+    (void)cliprdr_file_context_remote_set_flags(session->file, flags);
     return CHANNEL_RC_OK;
 }
 
-// The remote clipboard changed. If it holds text, ask for it.
+// The remote clipboard changed. If it holds files, tell the app; otherwise ask for its text.
 static UINT clipboard_server_format_list(CliprdrClientContext* clipboard, const CLIPRDR_FORMAT_LIST* list) {
+    ErgoRDPSession* session = clipboard_owner(clipboard);
+    if (!session) return CHANNEL_RC_OK;
+
+    bool hasText = false;
+    UINT32 fileFormat = 0;
+    for (UINT32 i = 0; i < list->numFormats; i++) {
+        const CLIPRDR_FORMAT* format = &list->formats[i];
+        if (format->formatId == CF_UNICODETEXT) hasText = true;
+        if (format->formatName && strcmp(format->formatName, kFileListFormat) == 0) fileFormat = format->formatId;
+    }
+    if (session->fileAttached) {
+        pthread_mutex_lock(&session->clipLock);
+        (void)cliprdr_file_context_clear(session->file);
+        (void)cliprdr_file_context_notify_new_server_format_list(session->file);
+        pthread_mutex_unlock(&session->clipLock);
+    } else {
+        fileFormat = 0;
+    }
+    pthread_mutex_lock(&session->lock);
+    session->serverFileFormat = fileFormat;
+    pthread_mutex_unlock(&session->lock);
+
     CLIPRDR_FORMAT_LIST_RESPONSE response = { 0 };
     response.common.msgType = CB_FORMAT_LIST_RESPONSE;
     response.common.msgFlags = CB_RESPONSE_OK;
     UINT status = clipboard->ClientFormatListResponse(clipboard, &response);
     if (status != CHANNEL_RC_OK) return status;
 
-    for (UINT32 i = 0; i < list->numFormats; i++) {
-        if (list->formats[i].formatId == CF_UNICODETEXT) {
-            CLIPRDR_FORMAT_DATA_REQUEST request = { 0 };
-            request.common.msgType = CB_FORMAT_DATA_REQUEST;
-            request.common.dataLen = 4;
-            request.requestedFormatId = CF_UNICODETEXT;
-            return clipboard->ClientFormatDataRequest(clipboard, &request);
-        }
+    if (fileFormat != 0) {
+        // The app fetches the list from the main thread: see ergordp_session_take_remote_files.
+        if (session->callbacks.remoteFiles) session->callbacks.remoteFiles(session->callbacks.user);
+        return CHANNEL_RC_OK;
     }
-    return CHANNEL_RC_OK;
+    return hasText ? clipboard_request(session, clipboard, CF_UNICODETEXT) : CHANNEL_RC_OK;
 }
 
 static UINT clipboard_server_format_list_response(CliprdrClientContext* clipboard,
@@ -250,11 +362,40 @@ static UINT clipboard_server_format_list_response(CliprdrClientContext* clipboar
     return CHANNEL_RC_OK;
 }
 
-// The remote text arrived (UTF-16). Hand it to the app as UTF-8.
+// Something asked of the server arrived: its text (UTF-16, handed to the app as UTF-8) or
+// its list of copied files (kept for whoever is waiting in remote_file_list).
 static UINT clipboard_server_format_data_response(CliprdrClientContext* clipboard,
                                                   const CLIPRDR_FORMAT_DATA_RESPONSE* response) {
-    ErgoRDPSession* session = clipboard->custom;
-    if (response->common.msgFlags != CB_RESPONSE_OK || !response->requestedFormatData) return CHANNEL_RC_OK;
+    ErgoRDPSession* session = clipboard_owner(clipboard);
+    if (!session) return CHANNEL_RC_OK;
+    bool ok = response->common.msgFlags == CB_RESPONSE_OK && response->requestedFormatData;
+
+    pthread_mutex_lock(&session->lock);
+    UINT32 format = CF_UNICODETEXT;
+    if (session->awaitedCount > 0) {
+        format = session->awaited[0];
+        session->awaitedCount--;
+        memmove(&session->awaited[0], &session->awaited[1], (size_t)session->awaitedCount * sizeof(UINT32));
+    }
+    if (format != CF_UNICODETEXT) {
+        free(session->remoteFileList);
+        session->remoteFileList = NULL;
+        session->remoteFileListSize = 0;
+        if (ok && response->common.dataLen > 0) {
+            session->remoteFileList = malloc(response->common.dataLen);
+            if (session->remoteFileList) {
+                memcpy(session->remoteFileList, response->requestedFormatData, response->common.dataLen);
+                session->remoteFileListSize = response->common.dataLen;
+            }
+        }
+    }
+    pthread_mutex_unlock(&session->lock);
+
+    if (format != CF_UNICODETEXT) {
+        (void)SetEvent(session->fileListArrived);
+        return CHANNEL_RC_OK;
+    }
+    if (!ok) return CHANNEL_RC_OK;
     size_t characters = response->common.dataLen / sizeof(WCHAR);
     char* text = ConvertWCharNToUtf8Alloc((const WCHAR*)response->requestedFormatData, characters, NULL);
     if (text) {
@@ -264,15 +405,41 @@ static UINT clipboard_server_format_data_response(CliprdrClientContext* clipboar
     return CHANNEL_RC_OK;
 }
 
-// The remote machine is pasting: send it the local text as UTF-16.
+// Turns a text/uri-list of local files into the file list Windows expects. Folders are
+// walked, so the list also names everything inside them. Returns CHANNEL_RC_OK and a buffer
+// to free(), or an error. `file` may be NULL when only the list is wanted.
+static UINT file_list_from_uris(wClipboard* converter, CliprdrFileContext* file, UINT32 flags,
+                                const char* uris, BYTE** data, UINT32* size, UINT32* count) {
+    UINT32 length = (UINT32)strlen(uris);
+    UINT32 descriptorBytes = 0;
+    ClipboardLock(converter);
+    bool ok = !file || cliprdr_file_context_update_client_data(file, uris, length);
+    ok = ok && ClipboardSetData(converter, ClipboardGetFormatId(converter, "text/uri-list"), uris, length);
+    FILEDESCRIPTORW* descriptors =
+        ok ? ClipboardGetData(converter, ClipboardGetFormatId(converter, kFileListFormat), &descriptorBytes) : NULL;
+    (void)ClipboardEmpty(converter);
+    ClipboardUnlock(converter);
+    if (!descriptors) return ERROR_INTERNAL_ERROR;
+
+    UINT32 entries = descriptorBytes / (UINT32)sizeof(FILEDESCRIPTORW);
+    UINT status = cliprdr_serialize_file_list_ex(flags, descriptors, entries, data, size);
+    free(descriptors);
+    if (status == CHANNEL_RC_OK && count) *count = entries;
+    return status;
+}
+
+// The remote machine is pasting: send it the local text as UTF-16, or the list of local files.
+// (The files' contents are then asked for piece by piece, which FreeRDP's helper answers.)
 static UINT clipboard_server_format_data_request(CliprdrClientContext* clipboard,
                                                  const CLIPRDR_FORMAT_DATA_REQUEST* request) {
-    ErgoRDPSession* session = clipboard->custom;
+    ErgoRDPSession* session = clipboard_owner(clipboard);
     CLIPRDR_FORMAT_DATA_RESPONSE response = { 0 };
     response.common.msgType = CB_FORMAT_DATA_RESPONSE;
     response.common.msgFlags = CB_RESPONSE_FAIL;
+    if (!session) return clipboard->ClientFormatDataResponse(clipboard, &response);
 
     WCHAR* wide = NULL;
+    BYTE* fileList = NULL;
     if (request->requestedFormatId == CF_UNICODETEXT) {
         pthread_mutex_lock(&session->lock);
         char* text = session->localClipboard ? strdup(session->localClipboard) : NULL;
@@ -287,10 +454,61 @@ static UINT clipboard_server_format_data_request(CliprdrClientContext* clipboard
                 response.requestedFormatData = (const BYTE*)wide;
             }
         }
+    } else if (session->fileAttached && request->requestedFormatId == session->localFileFormat) {
+        pthread_mutex_lock(&session->lock);
+        char* uris = session->localFiles ? strdup(session->localFiles) : NULL;
+        pthread_mutex_unlock(&session->lock);
+        if (uris) {
+            UINT32 size = 0;
+            pthread_mutex_lock(&session->clipLock);
+            UINT status = file_list_from_uris(session->converter, session->file,
+                                              cliprdr_file_context_remote_get_flags(session->file),
+                                              uris, &fileList, &size, NULL);
+            pthread_mutex_unlock(&session->clipLock);
+            free(uris);
+            if (status == CHANNEL_RC_OK && fileList) {
+                response.common.msgFlags = CB_RESPONSE_OK;
+                response.common.dataLen = size;
+                response.requestedFormatData = fileList;
+            }
+        }
     }
     UINT status = clipboard->ClientFormatDataResponse(clipboard, &response);
     free(wide);
+    free(fileList);
     return status;
+}
+
+// Called by FreeRDP's helper, on the main thread, for the server's list of copied files.
+// Asks the server and waits for the answer, which arrives on the channel's own thread.
+static const void* remote_file_list(void* userdata, const char* mimeType, size_t* size) {
+    ErgoRDPSession* session = userdata;
+    if (size) *size = 0;
+    if (!size || !mimeType || strcmp(mimeType, kFileListFormat) != 0) return NULL;
+
+    // Reset before checking for a closing channel, so its wake-up cannot be lost.
+    (void)ResetEvent(session->fileListArrived);
+    pthread_mutex_lock(&session->lock);
+    CliprdrClientContext* clipboard = (session->active && !session->filesClosing) ? session->clipboard : NULL;
+    UINT32 format = session->serverFileFormat;
+    free(session->remoteFileList);
+    session->remoteFileList = NULL;
+    session->remoteFileListSize = 0;
+    pthread_mutex_unlock(&session->lock);
+    if (!clipboard || format == 0) return NULL;
+
+    if (clipboard_request(session, clipboard, format) != CHANNEL_RC_OK) return NULL;
+    HANDLE events[2] = { session->fileListArrived, freerdp_abort_event(session->context) };
+    // This holds up the main thread, so a server that never answers is given up on quickly.
+    DWORD patience = freerdp_settings_get_uint32(session->context->settings, FreeRDP_TcpAckTimeout);
+    if (patience > 3000) patience = 3000;
+    (void)WaitForMultipleObjects(2, events, FALSE, patience);
+
+    pthread_mutex_lock(&session->lock);
+    const void* data = session->remoteFileList;   // stays valid until the next call or the end
+    *size = session->remoteFileListSize;
+    pthread_mutex_unlock(&session->lock);
+    return data;
 }
 
 // MARK: - Channels
@@ -315,6 +533,7 @@ static void channel_connected(void* context, const ChannelConnectedEventArgs* ev
         pthread_mutex_unlock(&session->lock);
     } else if (strcmp(event->name, CLIPRDR_SVC_CHANNEL_NAME) == 0) {
         CliprdrClientContext* clipboard = event->pInterface;
+        clipboard_owner_set(clipboard, session);
         clipboard->custom = session;
         clipboard->MonitorReady = clipboard_monitor_ready;
         clipboard->ServerCapabilities = clipboard_server_capabilities;
@@ -322,6 +541,8 @@ static void channel_connected(void* context, const ChannelConnectedEventArgs* ev
         clipboard->ServerFormatListResponse = clipboard_server_format_list_response;
         clipboard->ServerFormatDataRequest = clipboard_server_format_data_request;
         clipboard->ServerFormatDataResponse = clipboard_server_format_data_response;
+        // The helper adds its own handlers for the files' contents, and takes over `custom`.
+        if (session->file) session->fileAttached = cliprdr_file_context_init(session->file, clipboard);
         pthread_mutex_lock(&session->lock);
         session->clipboard = clipboard;
         pthread_mutex_unlock(&session->lock);
@@ -339,9 +560,22 @@ static void channel_disconnected(void* context, const ChannelDisconnectedEventAr
         session->displayReady = false;
         pthread_mutex_unlock(&session->lock);
     } else if (strcmp(event->name, CLIPRDR_SVC_CHANNEL_NAME) == 0) {
+        CliprdrClientContext* clipboard = event->pInterface;
         pthread_mutex_lock(&session->lock);
         session->clipboard = NULL;
+        session->filesClosing = true;
         pthread_mutex_unlock(&session->lock);
+        if (session->fileAttached) {
+            // Let go anyone waiting for a file list, then wait for the main thread to be out
+            // of the helper before detaching it.
+            (void)SetEvent(session->fileListArrived);
+            pthread_mutex_lock(&session->fileLock);
+            (void)cliprdr_file_context_uninit(session->file, clipboard);
+            session->fileAttached = false;
+            pthread_mutex_unlock(&session->fileLock);
+            clipboard->custom = NULL;
+        }
+        clipboard_owner_set(clipboard, NULL);
     } else {
         freerdp_client_OnChannelDisconnectedEventHandler(context, event);
     }
@@ -506,6 +740,13 @@ static void* session_main(void* argument) {
 // MARK: - Public interface
 
 static void free_session(ErgoRDPSession* session) {
+    if (session->file) cliprdr_file_context_free(session->file);
+    if (session->converter) ClipboardDestroy(session->converter);
+    if (session->fileListArrived) (void)CloseHandle(session->fileListArrived);
+    free(session->localFiles);
+    free(session->remoteFileList);
+    pthread_mutex_destroy(&session->fileLock);
+    pthread_mutex_destroy(&session->clipLock);
     if (session->context) freerdp_client_context_free(session->context);
     bridge_surface_release(session->surface);
     for (int i = 0; i < session->argc; i++) {
@@ -521,11 +762,28 @@ static void free_session(ErgoRDPSession* session) {
     free(session);
 }
 
-ErgoRDPSession* ergordp_session_start(const char* const* arguments, int count, const ErgoRDPCallbacks* callbacks) {
+ErgoRDPSession* ergordp_session_start(const char* const* arguments, int count, const ErgoRDPCallbacks* callbacks,
+                                      bool fileClipboard) {
     ErgoRDPSession* session = calloc(1, sizeof(ErgoRDPSession));
     if (!session) return NULL;
     session->callbacks = *callbacks;
     pthread_mutex_init(&session->lock, NULL);
+    pthread_mutex_init(&session->fileLock, NULL);
+    pthread_mutex_init(&session->clipLock, NULL);
+
+    if (fileClipboard) {
+        session->file = cliprdr_file_context_new(session);
+        session->converter = ClipboardCreate();
+        session->fileListArrived = CreateEvent(NULL, TRUE, FALSE, NULL);
+        if (session->file && session->converter && session->fileListArrived &&
+            cliprdr_file_context_set_locally_available(session->file, TRUE)) {
+            session->localFileFormat = ClipboardRegisterFormat(session->converter, kFileListFormat);
+        } else {
+            // Carry on with text only.
+            if (session->file) cliprdr_file_context_free(session->file);
+            session->file = NULL;
+        }
+    }
 
     session->argc = count + 1;
     session->argv = calloc((size_t)session->argc + 1, sizeof(char*));
@@ -652,12 +910,47 @@ bool ergordp_session_resize(ErgoRDPSession* session, int width, int height, int 
     return sent;
 }
 
-void ergordp_session_set_local_clipboard(ErgoRDPSession* session, const char* text) {
+void ergordp_session_set_local_clipboard(ErgoRDPSession* session, const char* text, const char* fileURIs) {
+    pthread_mutex_lock(&session->fileLock);
     pthread_mutex_lock(&session->lock);
     free(session->localClipboard);
     session->localClipboard = (text && text[0]) ? strdup(text) : NULL;
+    free(session->localFiles);
+    session->localFiles = (session->file && fileURIs && fileURIs[0]) ? strdup(fileURIs) : NULL;
     bool hasText = session->localClipboard != NULL;
+    bool hasFiles = session->localFiles != NULL;
     CliprdrClientContext* clipboard = session->active ? session->clipboard : NULL;
-    if (clipboard) clipboard_announce(session, clipboard, hasText);
     pthread_mutex_unlock(&session->lock);
+    // The channel cannot be torn down while `fileLock` is held, so `clipboard` stays valid.
+    if (clipboard) clipboard_announce(session, clipboard, hasText, hasFiles);
+    pthread_mutex_unlock(&session->fileLock);
+}
+
+bool ergordp_session_take_remote_files(ErgoRDPSession* session) {
+    if (!session->file) return false;
+    bool taken = false;
+    pthread_mutex_lock(&session->fileLock);
+    if (session->fileAttached) {
+        const char* types[] = { "text/uri-list" };
+        taken = cliprdr_file_context_set_local_clipboard_data(session->file, remote_file_list, session, types, 1);
+    }
+    pthread_mutex_unlock(&session->fileLock);
+    return taken;
+}
+
+int ergordp_file_list_count(const char* fileURIs) {
+    if (!fileURIs || !fileURIs[0]) return -1;
+    int result = -1;
+    wClipboard* converter = ClipboardCreate();
+    CliprdrFileContext* file = cliprdr_file_context_new(NULL);
+    if (converter && file) {
+        BYTE* data = NULL;
+        UINT32 size = 0, count = 0;
+        UINT32 flags = CB_STREAM_FILECLIP_ENABLED | CB_FILECLIP_NO_FILE_PATHS | CB_HUGE_FILE_SUPPORT_ENABLED;
+        if (file_list_from_uris(converter, file, flags, fileURIs, &data, &size, &count) == CHANNEL_RC_OK) result = (int)count;
+        free(data);
+    }
+    if (file) cliprdr_file_context_free(file);
+    if (converter) ClipboardDestroy(converter);
+    return result;
 }

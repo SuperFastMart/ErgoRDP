@@ -53,15 +53,20 @@ typedef struct {
     bool (*credentials)(void* user, bool forGateway, char* userName, char* domain, char* password, int capacity);
     /// The remote clipboard now holds this text (UTF-8).
     void (*remoteClipboard)(void* user, const char* text);
+    /// The remote clipboard now holds files. To make them pasteable on the Mac, call
+    /// ergordp_session_take_remote_files on the main thread. May be NULL.
+    void (*remoteFiles)(void* user);
     /// Always the last callback. `errorName` is FreeRDP's identifier (for example
     /// "ERRCONNECT_LOGON_FAILURE"), empty when nothing went wrong.
     void (*ended)(void* user, bool wasConnected, const char* errorName, const char* errorText);
 } ErgoRDPCallbacks;
 
 /// Starts a session. `arguments` are FreeRDP command-line options ("/v:host", "/u:user", ...),
-/// without a program name. Returns NULL if the session could not be created; otherwise `ended`
-/// is guaranteed to be called exactly once.
-ErgoRDPSession* ergordp_session_start(const char* const* arguments, int count, const ErgoRDPCallbacks* callbacks);
+/// without a program name. `fileClipboard` lets files be copied and pasted as well as text.
+/// Returns NULL if the session could not be created; otherwise `ended` is guaranteed to be
+/// called exactly once.
+ErgoRDPSession* ergordp_session_start(const char* const* arguments, int count, const ErgoRDPCallbacks* callbacks,
+                                      bool fileClipboard);
 
 /// Asks the session to disconnect. `ended` follows.
 void ergordp_session_stop(ErgoRDPSession* session);
@@ -79,7 +84,17 @@ void ergordp_session_key(ErgoRDPSession* session, uint16_t macKeyCode, bool down
 void ergordp_session_ctrl_alt_del(ErgoRDPSession* session);
 /// Asks the remote desktop to change size. Returns false if the server does not support it (yet).
 bool ergordp_session_resize(ErgoRDPSession* session, int width, int height, int scalePercent);
-/// Tells the remote machine what text the local clipboard holds (UTF-8), or NULL for none.
-void ergordp_session_set_local_clipboard(ErgoRDPSession* session, const char* text);
+/// Tells the remote machine what the local clipboard holds: text (UTF-8) and, for a session
+/// started with `fileClipboard`, files. Either may be NULL. `fileURIs` is one "file:///path"
+/// per line (percent-encoded, lines separated by CR LF, no trailing slash on folders).
+/// Nothing is sent until the remote machine pastes.
+void ergordp_session_set_local_clipboard(ErgoRDPSession* session, const char* text, const char* fileURIs);
+/// Puts the files the remote clipboard holds on the Mac's pasteboard. Each is fetched only when
+/// something pastes it. Main thread only; can wait a few seconds for the server. Returns true
+/// if the pasteboard now holds them.
+bool ergordp_session_take_remote_files(ErgoRDPSession* session);
+/// How many files and folders `fileURIs` would offer to a remote machine (folders are walked),
+/// or -1 if the list cannot be offered. For checking a list without a session.
+int ergordp_file_list_count(const char* fileURIs);
 
 #endif

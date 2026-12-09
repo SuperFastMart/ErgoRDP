@@ -25,7 +25,7 @@ if bundled {
         .linkedLibrary("rdpsnd-common"), .linkedLibrary("remdesk-common"),
         .linkedLibrary("ssl"), .linkedLibrary("crypto"), .linkedLibrary("z"),
     ]
-    engine += ["VideoToolbox", "CoreMedia", "CoreVideo", "AVFoundation", "AVFAudio", "AudioToolbox", "CoreAudio", "AppKit", "Security", "SystemConfiguration", "IOKit", "Carbon", "PCSC"].map { .linkedFramework($0) }
+    engine += ["VideoToolbox", "CoreMedia", "CoreVideo", "UniformTypeIdentifiers", "AVFoundation", "AVFAudio", "AudioToolbox", "CoreAudio", "AppKit", "Security", "SystemConfiguration", "IOKit", "Carbon", "PCSC"].map { .linkedFramework($0) }
 }
 
 let package = Package(

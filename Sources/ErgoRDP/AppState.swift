@@ -75,6 +75,8 @@ final class AppState: ObservableObject {
     var sessionAreaSize = CGSize(width: 1000, height: 640)
     private var clipboardTimer: Timer?
     private var clipboardChangeCount = NSPasteboard.general.changeCount
+    /// The pasteboard change that put a session's files on it, so they are not offered back.
+    private var remoteFilesChangeCount = -1
     /// Holds sessions back until an account's password is known to work. See `SignInGate`.
     private var gate = SignInGate<UUID>()
     /// Passwords the user chose not to save; kept until the app quits.
@@ -498,6 +500,7 @@ final class AppState: ObservableObject {
             self?.offerClipboard(to: id)
         }
         remote.onRemoteClipboard = { [weak self] text in self?.remoteClipboardChanged(text) }
+        remote.onRemoteFiles = { [weak self] in self?.remoteFilesOffered(by: id) }
         remote.onEnded = { [weak self, weak view] _, errorName, errorText in
             view?.isConnected = false
             self?.embeddedEnded(id, token: token, errorName: errorName, errorText: errorText)
@@ -518,7 +521,7 @@ final class AppState: ObservableObject {
         embedded[id] = (remote, view)
         trace(id)
 
-        if !remote.start(arguments: arguments) {
+        if !remote.start(arguments: arguments, fileClipboard: UserDefaults.standard.bool(forKey: "fileClipboard")) {
             embedded[id] = nil
             sessions[id]?.lastError = "The session could not be started. ErgoRDP may have too many sessions open, or FreeRDP did not accept the connection settings."
             finished(id, pid: token, exitCode: 255)
@@ -604,8 +607,9 @@ final class AppState: ObservableObject {
 
     // MARK: - Clipboard
 
-    /// While sessions are open, copied text is shared both ways. The remote machine only reads
-    /// the Mac's clipboard when something is pasted there.
+    /// While sessions are open, copied text is shared both ways, and copied files too when that
+    /// is switched on in Settings. The remote machine only reads the Mac's clipboard when
+    /// something is pasted there.
     private func startClipboardSharing() {
         guard clipboardTimer == nil else { return }
         clipboardChangeCount = NSPasteboard.general.changeCount
@@ -618,14 +622,27 @@ final class AppState: ObservableObject {
         let count = NSPasteboard.general.changeCount
         guard count != clipboardChangeCount else { return }
         clipboardChangeCount = count
-        let text = NSPasteboard.general.string(forType: .string)
+        let (text, files) = localClipboard()
         for (id, session) in embedded where sessions[id]?.state == .connected {
-            session.remote.setLocalClipboard(text)
+            session.remote.setLocalClipboard(text: text, files: files)
         }
     }
 
     private func offerClipboard(to id: UUID) {
-        embedded[id]?.remote.setLocalClipboard(NSPasteboard.general.string(forType: .string))
+        let (text, files) = localClipboard()
+        embedded[id]?.remote.setLocalClipboard(text: text, files: files)
+    }
+
+    /// What the Mac's clipboard holds that a session may be offered.
+    private func localClipboard() -> (text: String?, files: [URL]) {
+        let pasteboard = NSPasteboard.general
+        // Files a session put there are stand-ins that only it can fill; never offer them on.
+        guard pasteboard.changeCount != remoteFilesChangeCount else { return (nil, []) }
+        var files: [URL] = []
+        if UserDefaults.standard.bool(forKey: "fileClipboard") {
+            files = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+        }
+        return (pasteboard.string(forType: .string), files)
     }
 
     private func remoteClipboardChanged(_ text: String) {
@@ -633,6 +650,14 @@ final class AppState: ObservableObject {
         NSPasteboard.general.setString(text, forType: .string)
         // This change came from a session, so do not announce it back.
         clipboardChangeCount = NSPasteboard.general.changeCount
+    }
+
+    /// A session's clipboard holds files: put them on the Mac's pasteboard. Each is fetched from
+    /// the remote machine only when it is pasted here.
+    private func remoteFilesOffered(by id: UUID) {
+        guard let remote = embedded[id]?.remote, remote.takeRemoteFiles() else { return }
+        clipboardChangeCount = NSPasteboard.general.changeCount
+        remoteFilesChangeCount = clipboardChangeCount
     }
 
     // MARK: - Sessions in a separate window

@@ -35,8 +35,20 @@ if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--edit-check" 
     }
 }
 
+// `ergordp-inspect --file-list <path…>` reports how many files and folders copying those paths
+// would offer to a remote machine. Checks the file copy and paste plumbing without a session.
+if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--file-list" {
+    let files = CommandLine.arguments.dropFirst(2).map { URL(fileURLWithPath: $0) }
+    if let count = RemoteSession.offeredFileCount(for: files) {
+        print("would offer \(count) files and folders")
+        exit(0)
+    }
+    print("these cannot be offered")
+    exit(1)
+}
+
 guard CommandLine.arguments.count == 2 else {
-    FileHandle.standardError.write(Data("usage: ergordp-inspect <file.rdg>\n       ergordp-inspect --frame <out.png> <FreeRDP options…>\n".utf8))
+    FileHandle.standardError.write(Data("usage: ergordp-inspect <file.rdg>\n       ergordp-inspect --frame <out.png> <FreeRDP options…>\n       ergordp-inspect --file-list <path…>\n".utf8))
     exit(64)
 }
 
@@ -96,7 +108,10 @@ func captureFrame(to path: String, arguments: [String]) -> Never {
     }
     session.credentialsHandler = { _, _, _ in nil }
 
-    guard session.start(arguments: arguments) else {
+    session.onRemoteFiles = { print("remote clipboard: files, taken: \(session.takeRemoteFiles())") }
+    // ERGORDP_INSPECT_FILES starts the session with file copy and paste switched on.
+    let fileClipboard = ProcessInfo.processInfo.environment["ERGORDP_INSPECT_FILES"] != nil
+    guard session.start(arguments: arguments, fileClipboard: fileClipboard) else {
         print("the options were not accepted")
         exit(64)
     }
@@ -122,7 +137,7 @@ func captureFrame(to path: String, arguments: [String]) -> Never {
         session.wheel(x: 321, y: 123, delta: 120)
         session.wheel(x: 321, y: 123, delta: -120)
         session.sendCtrlAltDelete()
-        session.setLocalClipboard("hello from the Mac")
+        session.setLocalClipboard(text: "hello from the Mac")
         print("resize accepted: \(session.resize(width: 1024, height: 700, scalePercent: 100))")
         RunLoop.main.run(until: Date().addingTimeInterval(1))
     }

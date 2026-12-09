@@ -15,6 +15,8 @@ Manager (RDCMan) organises them.
   password that has not worked yet is tried on one server before the rest.
 - **Passwords stay in the macOS Keychain.** They are never written to the
   `.rdg` file.
+- **Copy and paste between the Mac and a session.** Text always; files and
+  folders too if you switch that on in Settings.
 
 ErgoRDP is an early release. It is used daily by its author, but expect rough
 edges.

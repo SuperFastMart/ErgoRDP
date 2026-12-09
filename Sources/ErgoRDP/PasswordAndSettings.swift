@@ -166,6 +166,7 @@ struct GeneralSettings: View {
     @AppStorage("defaultHeight") private var defaultHeight = 900
     @AppStorage("separateWindows") private var separateWindows = false
     @AppStorage("fullResolution") private var fullResolution = true
+    @AppStorage("fileClipboard") private var fileClipboard = false
 
     var body: some View {
         Form {
@@ -192,6 +193,12 @@ struct GeneralSettings: View {
             Section("Sessions") {
                 Toggle("Open each session in its own window", isOn: $separateWindows)
                 Text("Off: sessions appear inside ErgoRDP, where the server’s details are. On: each session opens in a window of the FreeRDP app. Applies to sessions you start from now on.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            Section("Clipboard") {
+                Toggle("Copy and paste files as well as text", isOn: $fileClipboard)
+                Text("Off: only text is shared with sessions. On: a file or folder copied on one side can be pasted on the other. A server you are connected to can read any file you have copied on the Mac, even if you never paste it there. Applies to sessions you start from now on.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }

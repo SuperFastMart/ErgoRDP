@@ -56,6 +56,8 @@ public final class RemoteSession {
     public var onPaint: (() -> Void)?
     public var onPointer: ((RemotePointer) -> Void)?
     public var onRemoteClipboard: ((String) -> Void)?
+    /// The remote clipboard now holds files. Call `takeRemoteFiles()` to make them pasteable here.
+    public var onRemoteFiles: (() -> Void)?
     /// Always the last call: whether the session had connected, and FreeRDP's error identifier
     /// (empty if none) and description.
     public var onEnded: ((Bool, String, String) -> Void)?
@@ -75,7 +77,8 @@ public final class RemoteSession {
 
     /// Starts connecting. `arguments` are FreeRDP options such as "/v:host" and "/u:user".
     /// Returns false if the options were not accepted; otherwise `onEnded` will be called.
-    public func start(arguments: [String]) -> Bool {
+    /// `fileClipboard` lets files be copied and pasted as well as text.
+    public func start(arguments: [String], fileClipboard: Bool = false) -> Bool {
         guard handle == nil else { return false }
         // The session keeps this object alive until it has ended.
         let user = Unmanaged.passRetained(self).toOpaque()
@@ -146,6 +149,11 @@ public final class RemoteSession {
             let string = String(cString: text)
             DispatchQueue.main.async { session.onRemoteClipboard?(string) }
         }
+        callbacks.remoteFiles = { user in
+            guard let user else { return }
+            let session = Unmanaged<RemoteSession>.fromOpaque(user).takeUnretainedValue()
+            DispatchQueue.main.async { session.onRemoteFiles?() }
+        }
         callbacks.ended = { user, wasConnected, errorName, errorText in
             guard let user else { return }
             let session = Unmanaged<RemoteSession>.fromOpaque(user).takeUnretainedValue()
@@ -165,7 +173,7 @@ public final class RemoteSession {
         defer { strings.forEach { free($0) } }
         let pointers = strings.map { UnsafePointer<CChar>($0) }
         handle = pointers.withUnsafeBufferPointer { buffer in
-            ergordp_session_start(buffer.baseAddress, Int32(buffer.count), &callbacks)
+            ergordp_session_start(buffer.baseAddress, Int32(buffer.count), &callbacks, fileClipboard)
         }
         if handle == nil {
             Unmanaged<RemoteSession>.fromOpaque(user).release()
@@ -224,8 +232,34 @@ public final class RemoteSession {
         return ergordp_session_resize(handle, Int32(width), Int32(height), Int32(scalePercent))
     }
 
-    /// Tells the remote machine what text the local clipboard holds.
-    public func setLocalClipboard(_ text: String?) {
-        if let handle { ergordp_session_set_local_clipboard(handle, text) }
+    /// Tells the remote machine what the local clipboard holds. Files are only offered by a
+    /// session started with `fileClipboard`. Nothing is sent until the remote machine pastes.
+    public func setLocalClipboard(text: String?, files: [URL] = []) {
+        if let handle { ergordp_session_set_local_clipboard(handle, text, Self.uriList(for: files)) }
+    }
+
+    /// Puts the files the remote clipboard holds on the Mac's pasteboard; each is fetched when
+    /// it is pasted. Main thread only. Returns whether the pasteboard now holds them.
+    public func takeRemoteFiles() -> Bool {
+        guard let handle else { return false }
+        return ergordp_session_take_remote_files(handle)
+    }
+
+    /// The form FreeRDP wants a list of local files in: one "file:///path" per line, with no
+    /// trailing slash on folders (it rejects those) and no blank lines.
+    static func uriList(for files: [URL]) -> String? {
+        let lines = files.filter(\.isFileURL).map {
+            URL(fileURLWithPath: $0.standardizedFileURL.path, isDirectory: false).absoluteString
+        }
+        return lines.isEmpty ? nil : lines.joined(separator: "\r\n")
+    }
+
+    /// How many files and folders would be offered to a remote machine for these (folders are
+    /// walked), or `nil` if they cannot be offered, for example because a name has a character
+    /// Windows does not allow.
+    public static func offeredFileCount(for files: [URL]) -> Int? {
+        guard let list = uriList(for: files) else { return nil }
+        let count = ergordp_file_list_count(list)
+        return count < 0 ? nil : Int(count)
     }
 }
