@@ -29,7 +29,7 @@ The public half of the update key is `update_public_key` in
 
 ## Making a release
 
-1. Commit and push everything.
+1. Write what changed in `release-notes/1.2.0.md` (it becomes the text of the GitHub release), then commit and push everything.
 2. Try it without publishing:
 
    ```sh

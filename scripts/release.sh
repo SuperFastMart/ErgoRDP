@@ -82,6 +82,12 @@ fi
 
 git tag -a "$tag" -m "$app_name $version"
 git push origin "$tag"
+# Release notes come from release-notes/<version>.md when there is one.
+if [[ -f "release-notes/$version.md" ]]; then
+    notes=(--notes-file "release-notes/$version.md")
+else
+    notes=(--generate-notes)
+fi
 gh release create "$tag" "$dmg" "$zip" dist/appcast.xml \
-    --repo "$github_repo" --title "$app_name $version" --generate-notes
+    --repo "$github_repo" --title "$app_name $version" "${notes[@]}"
 echo "Published https://github.com/$github_repo/releases/tag/$tag"
