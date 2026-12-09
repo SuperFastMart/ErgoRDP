@@ -1,0 +1,71 @@
+# Releasing ErgoRDP
+
+For whoever publishes releases. Users and contributors do not need any of this.
+
+## One-off setup on the release Mac
+
+```sh
+brew install cmake gh
+./scripts/setup-signing.sh
+```
+
+`setup-signing.sh` creates two things in
+`~/Library/Application Support/ErgoRDP/Signing/`:
+
+| File | What it is for |
+| --- | --- |
+| `ergordp-signing.keychain-db` and `keychain-password` | The certificate every build is signed with. macOS lets a new version read the passwords an older version saved only if both carry this signature. |
+| `sparkle-ed25519-private-key` | Signs each update. The app refuses any update that was not signed with it. |
+
+**Back this folder up somewhere safe and private.** If it is lost, no new
+version can update the copies people already have: they would have to
+download the app again by hand and re-enter their saved passwords. If it
+leaks, someone else could sign an update the app would accept. Never commit it.
+
+The public half of the update key is `update_public_key` in
+`scripts/config.sh`. A fork must replace it with its own
+(`swift scripts/update-public-key.swift` prints it) and change `bundle_id` and
+`github_repo` there too.
+
+## Making a release
+
+1. Commit and push everything.
+2. Try it without publishing:
+
+   ```sh
+   ./scripts/release.sh 1.2.0
+   ```
+
+   This runs the tests, builds the app with FreeRDP built in, and leaves the
+   disk image, the update archive and the update feed in `./dist`. Open the
+   disk image and check the app.
+3. Publish:
+
+   ```sh
+   ./scripts/release.sh 1.2.0 --publish
+   ```
+
+   This tags `v1.2.0` and creates the GitHub release with the three files
+   attached. Copies of the app that are already installed find it through
+   `releases/latest/download/appcast.xml` within a day, or straight away with
+   **ErgoRDP ▸ Check for Updates…**.
+
+Version numbers must go up: the app only installs a version higher than its own.
+
+## What a release is not (yet)
+
+Releases are signed with a self-made certificate, not an Apple Developer ID,
+and are not notarised by Apple. macOS therefore blocks the first launch of a
+downloaded copy until the user allows it in System Settings (the README walks
+through it). Updates installed by the app itself are not blocked.
+
+Removing that first-launch step needs a paid Apple Developer Program
+membership: sign with the Developer ID certificate and notarise the disk image
+in `release.sh`. Switching certificates changes the app's signature, so
+existing users would be asked for each saved password once more.
+
+## Updating FreeRDP or OpenSSL
+
+Change the version and checksum at the top of `scripts/build-deps.sh`, delete
+`vendor/`, and build again. Connect to a real Windows machine before releasing:
+the automated tests do not cover the protocol engine.

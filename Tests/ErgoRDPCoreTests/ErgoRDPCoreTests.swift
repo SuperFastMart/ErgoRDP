@@ -1,0 +1,585 @@
+import Foundation
+import Testing
+@testable import ErgoRDPCore
+
+// A made-up file in the same shape RDCMan 3.1 writes: UTF-8 with a BOM, CRLF line endings,
+// file-scoped credential profiles, nested groups, and DPAPI password blobs that must be ignored.
+private let sampleRDG: Data = {
+    let xml = """
+    <?xml version="1.0" encoding="utf-8"?>
+    <RDCMan programVersion="3.1" schemaVersion="3">
+      <file>
+        <credentialsProfiles>
+          <credentialsProfile inherit="None">
+            <profileName scope="Local">corp\\admin</profileName>
+            <userName>admin</userName>
+            <password>AQAAANCMnd8BFdERjHoAwE/Cl+sBAAAA</password>
+            <domain>corp</domain>
+          </credentialsProfile>
+        </credentialsProfiles>
+        <properties>
+          <expanded>True</expanded>
+          <name>Example</name>
+        </properties>
+        <group>
+          <properties>
+            <expanded>False</expanded>
+            <name>Datacentre</name>
+          </properties>
+          <logonCredentials inherit="None">
+            <profileName scope="File">corp\\admin</profileName>
+          </logonCredentials>
+          <group>
+            <properties>
+              <name>Hosts</name>
+            </properties>
+            <server>
+              <properties>
+                <displayName>HV01</displayName>
+                <name>192.0.2.10</name>
+                <comment>Hypervisor</comment>
+              </properties>
+            </server>
+            <server>
+              <properties>
+                <name>192.0.2.11</name>
+              </properties>
+              <logonCredentials inherit="FromParent" />
+              <connectionSettings inherit="None">
+                <connectToConsole>True</connectToConsole>
+                <port>3390</port>
+              </connectionSettings>
+              <remoteDesktop inherit="None">
+                <sameSizeAsClientArea>False</sameSizeAsClientArea>
+                <fullScreen>False</fullScreen>
+                <size>1280 x 1024</size>
+              </remoteDesktop>
+            </server>
+          </group>
+        </group>
+        <group>
+          <properties>
+            <name>Branch</name>
+          </properties>
+          <logonCredentials inherit="None">
+            <profileName scope="Local">Custom</profileName>
+            <userName>jane</userName>
+            <password>AQAAANCMnd8BFdERjHoAwE/Cl+sBAAAA</password>
+            <domain>branch.example</domain>
+          </logonCredentials>
+          <gatewaySettings inherit="None">
+            <enabled>True</enabled>
+            <hostName>gw.example.com</hostName>
+          </gatewaySettings>
+          <server>
+            <properties>
+              <displayName>BR-DC01</displayName>
+              <name>198.51.100.5</name>
+            </properties>
+          </server>
+          <server>
+            <properties>
+              <name>198.51.100.6</name>
+            </properties>
+            <logonCredentials inherit="None">
+              <profileName scope="Global">not-in-this-file</profileName>
+            </logonCredentials>
+          </server>
+        </group>
+        <server>
+          <properties>
+            <name>loose.example.com</name>
+          </properties>
+        </server>
+      </file>
+      <connected />
+    </RDCMan>
+    """.replacingOccurrences(of: "\n", with: "\r\n")
+    return Data([0xEF, 0xBB, 0xBF]) + Data(xml.utf8)
+}()
+
+/// Parents are weak references: keep the returned file node alive while using its servers.
+private func sample() throws -> RDGNode {
+    try RDGParser.parse(data: sampleRDG)
+}
+
+private func server(_ file: RDGNode, _ address: String) throws -> RDGNode {
+    try #require(file.servers.first { $0.name == address })
+}
+
+@Suite struct ParsingTests {
+    @Test func readsTreeInFileOrder() throws {
+        let file = try sample()
+        #expect(file.kind == .file)
+        #expect(file.title == "Example")
+        #expect(file.children.map(\.title) == ["Datacentre", "Branch", "loose.example.com"])
+        #expect(file.children.map(\.kind) == [.group, .group, .server])
+        #expect(file.servers.map(\.name) == ["192.0.2.10", "192.0.2.11", "198.51.100.5", "198.51.100.6", "loose.example.com"])
+    }
+
+    @Test func readsServerProperties() throws {
+        let file = try sample()
+        let hv = try server(file, "192.0.2.10")
+        #expect(hv.title == "HV01")
+        #expect(hv.comment == "Hypervisor")
+        #expect(hv.path == ["Example", "Datacentre", "Hosts", "HV01"])
+        // A server without a display name is shown by its address.
+        #expect(try server(file, "192.0.2.11").title == "192.0.2.11")
+    }
+
+    @Test func readsExpandedFlags() throws {
+        let file = try sample()
+        #expect(file.expanded)
+        #expect(file.children[0].expanded == false)
+    }
+
+    @Test func readsProfilesWithoutPasswords() throws {
+        let file = try sample()
+        #expect(file.credentialsProfiles == [
+            CredentialsProfile(name: "corp\\admin", scope: "Local", userName: "admin", domain: "corp")
+        ])
+    }
+
+    @Test func rejectsOtherFiles() {
+        #expect(throws: RDGParseError.notRDCMan) {
+            try RDGParser.parse(data: Data("<plist><dict/></plist>".utf8))
+        }
+        #expect(throws: RDGParseError.noFile) {
+            try RDGParser.parse(data: Data("<RDCMan schemaVersion=\"3\"/>".utf8))
+        }
+        #expect(throws: RDGParseError.self) {
+            try RDGParser.parse(data: Data("not xml at all".utf8))
+        }
+    }
+
+    @Test func parsesSizes() {
+        #expect(RDGParser.parseSize("1024 x 768")?.width == 1024)
+        #expect(RDGParser.parseSize("1024 x 768")?.height == 768)
+        #expect(RDGParser.parseSize("1920x1080")?.height == 1080)
+        #expect(RDGParser.parseSize("big") == nil)
+        #expect(RDGParser.parseSize("0 x 0") == nil)
+    }
+}
+
+@Suite struct LogonTests {
+    @Test func inheritsProfileThroughNestedGroups() throws {
+        let file = try sample()
+        let logon = try #require(try server(file, "192.0.2.10").resolveLogon().logon)
+        #expect(logon.userName == "admin")
+        #expect(logon.domain == "corp")
+        #expect(logon.account == "corp\\admin")
+        #expect(logon.definedOn == "Datacentre")
+        #expect(logon.inherited)
+        #expect(logon.profileName == "corp\\admin")
+    }
+
+    @Test func inheritFromParentIsNotAnOverride() throws {
+        // <logonCredentials inherit="FromParent" /> must fall through to the group.
+        let file = try sample()
+        let logon = try #require(try server(file, "192.0.2.11").resolveLogon().logon)
+        #expect(logon.account == "corp\\admin")
+    }
+
+    @Test func readsCustomLogonOnGroup() throws {
+        let file = try sample()
+        let logon = try #require(try server(file, "198.51.100.5").resolveLogon().logon)
+        #expect(logon.account == "branch.example\\jane")
+        #expect(logon.profileName == nil)
+    }
+
+    @Test func reportsProfileTheFileDoesNotDefine() throws {
+        let file = try sample()
+        let resolution = try server(file, "198.51.100.6").resolveLogon()
+        #expect(resolution == .missingProfile(name: "not-in-this-file", definedOn: "198.51.100.6"))
+        #expect(resolution.logon == nil)
+    }
+
+    @Test func noLogonAnywhere() throws {
+        let file = try sample()
+        #expect(try server(file, "loose.example.com").resolveLogon() == LogonResolution.none)
+    }
+
+    @Test func splitsDomainTypedIntoUserName() {
+        let logon = ResolvedLogon(userName: "CORP\\Admin", domain: "")
+        #expect(logon.userName == "Admin")
+        #expect(logon.domain == "CORP")
+        #expect(logon.accountKey == "corp\\admin")
+        // A UPN stays whole.
+        #expect(ResolvedLogon(userName: "jane@example.com", domain: "").account == "jane@example.com")
+    }
+}
+
+@Suite struct CommandTests {
+    @Test func basicServer() throws {
+        let file = try sample()
+        let node = try server(file, "192.0.2.10")
+        let args = FreeRDPCommand.arguments(for: node, logon: node.resolveLogon().logon, password: "s3cret")
+        #expect(args == [
+            "/v:192.0.2.10", "/u:admin", "/d:corp", "/p:s3cret", "/t:HV01",
+            "/cert:tofu", "-sdl-connection-dialog", "/size:1600x900", "+dynamic-resolution", "+clipboard",
+        ])
+    }
+
+    @Test func portConsoleAndSizeFromServerSettings() throws {
+        let file = try sample()
+        let node = try server(file, "192.0.2.11")
+        let args = FreeRDPCommand.arguments(for: node, logon: node.resolveLogon().logon, password: nil)
+        #expect(args.contains("/v:192.0.2.11:3390"))
+        #expect(args.contains("/admin"))
+        #expect(args.contains("/size:1280x1024"))
+        #expect(!args.contains { $0.hasPrefix("/p:") })
+    }
+
+    @Test func embeddedSessionFitsTheViewAndSkipsTheSeparateAppOption() throws {
+        let file = try sample()
+        // This server asks for 1280x1024 in the file; embedded, the view's size wins.
+        let node = try server(file, "192.0.2.11")
+        let options = LaunchOptions(embeddedSize: .init(width: 2401, height: 1500, scalePercent: 200), keyboardLayout: 0x809)
+        let args = FreeRDPCommand.arguments(for: node, logon: node.resolveLogon().logon, password: nil, options: options)
+        #expect(args.contains("/size:2400x1500"))
+        #expect(!args.contains("/size:1280x1024"))
+        #expect(args.contains("+dynamic-resolution"))
+        #expect(args.contains("/scale-desktop:200"))
+        #expect(args.contains("/scale-device:180"))
+        #expect(args.contains("/kbd:layout:0x809"))
+        #expect(!args.contains("-sdl-connection-dialog"))
+        #expect(args.contains("/admin"))
+    }
+
+    @Test func embeddedSessionOnAStandardDisplayAddsNoScaling() throws {
+        let file = try sample()
+        let node = try server(file, "192.0.2.10")
+        let options = LaunchOptions(embeddedSize: .init(width: 1200, height: 800, scalePercent: 100))
+        let args = FreeRDPCommand.arguments(for: node, logon: nil, password: nil, options: options)
+        #expect(args.contains("/size:1200x800"))
+        #expect(!args.contains { $0.hasPrefix("/scale") || $0.hasPrefix("/kbd") })
+    }
+
+    @Test func inheritedGateway() throws {
+        let file = try sample()
+        let node = try server(file, "198.51.100.5")
+        let args = FreeRDPCommand.arguments(for: node, logon: node.resolveLogon().logon, password: "x")
+        #expect(args.contains("/gateway:g:gw.example.com"))
+    }
+
+    @Test func noLogonMeansNoCredentialArguments() throws {
+        let file = try sample()
+        let node = try server(file, "loose.example.com")
+        let args = FreeRDPCommand.arguments(for: node, logon: nil, password: "ignored")
+        #expect(!args.contains { $0.hasPrefix("/u:") || $0.hasPrefix("/p:") || $0.hasPrefix("/d:") })
+    }
+
+    @Test func lineBreaksInAFileCannotAddArguments() {
+        // FreeRDP reads one argument per line. A crafted .rdg must not be able to inject one.
+        let node = RDGNode(kind: .server, name: "host.example\n/drive:home,/Users", displayName: "Nice name\r\n/shell:cmd.exe\u{2028}/admin")
+        let logon = ResolvedLogon(userName: "user\n/f", domain: "dom\u{0}ain")
+        let args = FreeRDPCommand.arguments(for: node, logon: logon, password: "pass\nword")
+        let payload = String(decoding: FreeRDPCommand.stdinPayload(args), as: UTF8.self)
+        let lines = payload.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+
+        #expect(lines.count == args.count)
+        for line in lines {
+            let isOption = line.hasPrefix("/") || line.hasPrefix("+") || line.hasPrefix("-")
+            #expect(isOption)
+        }
+        #expect(!lines.contains { $0.hasPrefix("/drive") || $0.hasPrefix("/shell") || $0 == "/admin" || $0 == "/f" })
+        #expect(lines.contains("/v:host.example/drive:home,/Users"))
+        #expect(lines.contains("/d:domain"))
+    }
+
+    @Test func gatewayHostWithCommaIsDropped() {
+        let node = RDGNode(kind: .server, name: "host")
+        node.gateway = GatewaySettings(enabled: true, hostName: "gw.example.com,p:leak")
+        let args = FreeRDPCommand.arguments(for: node, logon: nil, password: nil)
+        #expect(!args.contains { $0.hasPrefix("/gateway") })
+    }
+
+    @Test func hostArgument() {
+        #expect(FreeRDPCommand.hostArgument("host", port: nil) == "host")
+        #expect(FreeRDPCommand.hostArgument("host", port: 3389) == "host")
+        #expect(FreeRDPCommand.hostArgument("host", port: 3390) == "host:3390")
+        #expect(FreeRDPCommand.hostArgument("fe80::1", port: 3390) == "[fe80::1]:3390")
+        #expect(FreeRDPCommand.hostArgument("host", port: 99999) == "host")
+    }
+
+    @Test func redactionHidesPassword() {
+        let redacted = FreeRDPCommand.redacted(["/v:h", "/p:hunter2", "/u:me"])
+        #expect(redacted == ["/v:h", "/p:********", "/u:me"])
+    }
+}
+
+@Suite struct OutcomeTests {
+    @Test func recognisesRefusedSignIn() {
+        let line = "[10:00:00:000] [1:2] [ERROR][com.freerdp.core] - [nla_recv_pdu]: ERRCONNECT_LOGON_FAILURE [0x00020014]"
+        #expect(FreeRDPOutcome.authFailure(in: line) == "The user name or password was rejected.")
+        #expect(FreeRDPOutcome.authFailure(in: "x ERRCONNECT_ACCOUNT_LOCKED_OUT y") == "The account is locked out.")
+        #expect(FreeRDPOutcome.authFailure(in: "x ERRCONNECT_PASSWORD_CERTAINLY_EXPIRED y") == "The password has expired.")
+    }
+
+    @Test func unreachableHostIsNotAnAuthFailure() {
+        let line = "[10:57:01:830] [66062:6e6ff001] [ERROR][com.freerdp.core.nego] - [nego_connect]: Failed to connect"
+        #expect(FreeRDPOutcome.authFailure(in: line) == nil)
+        #expect(FreeRDPOutcome.errorMessage(in: line) == "Failed to connect")
+    }
+
+    @Test func infoLinesAreNotErrors() {
+        let line = "[10:57:00:969] [1:2] [INFO][com.freerdp.client.SDL] - [winpr_LogOutputFunction]: Created renderer: metal"
+        #expect(FreeRDPOutcome.errorMessage(in: line) == nil)
+    }
+
+    @Test func recognisesEstablishedSession() {
+        // Captured from FreeRDP 3.34 connecting to a local test server.
+        let line = "[11:08:51:359] [68784:6be5f001] [INFO][com.freerdp.gdi] - [gdi_init_ex]: Local framebuffer format  PIXEL_FORMAT_BGRA32"
+        #expect(FreeRDPOutcome.sessionEstablished(in: line))
+        #expect(!FreeRDPOutcome.sessionEstablished(in: "[11:08:51:261] [1:2] [WARN][com.freerdp.crypto] - [tls_verify_certificate]: checking"))
+    }
+
+    @Test func recognisesChangedCertificate() {
+        // Captured from FreeRDP 3.34 after the test server was given a new certificate.
+        let changed = "[11:16:30:761] [70893:6ebdf001] [ERROR][com.freerdp.crypto] - [tls_print_certificate_error]: @    WARNING: NEW HOST IDENTIFICATION!     @"
+        #expect(FreeRDPOutcome.certificateChanged(in: changed))
+        // First contact prints a different banner and is accepted without asking.
+        let firstContact = "[11:14:58:723] [70485:6eb0f001] [ERROR][com.freerdp.crypto] - [tls_print_new_certificate_warn]: @    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @"
+        #expect(!FreeRDPOutcome.certificateChanged(in: firstContact))
+        // Certificate notices are not the reason a session ended.
+        #expect(FreeRDPOutcome.errorMessage(in: firstContact) == nil)
+        #expect(FreeRDPOutcome.errorMessage(in: changed) == nil)
+    }
+
+    @Test func recognisesPlainMessages() {
+        #expect(FreeRDPOutcome.isPlainMessage("The connection failed."))
+        #expect(!FreeRDPOutcome.isPlainMessage("[11:08:18:580] [1:2] [ERROR][com.freerdp.client.SDL] - [handleShow]: ERRCONNECT_CONNECT_FAILED [0x00020006]"))
+        #expect(!FreeRDPOutcome.isPlainMessage(""))
+    }
+
+    @Test func exitCodes() {
+        #expect(FreeRDPOutcome.endedNormally(exitCode: 0))
+        #expect(FreeRDPOutcome.endedNormally(exitCode: 11))
+        #expect(!FreeRDPOutcome.endedNormally(exitCode: 141))
+    }
+}
+
+@Suite struct PasswordStoreTests {
+    @Test func memoryStoreRoundTrip() {
+        let store = MemoryPasswordStore()
+        #expect(store.password(for: "corp\\admin") == nil)
+        store.setPassword("a", for: "corp\\admin")
+        #expect(store.password(for: "corp\\admin") == "a")
+        store.deletePassword(for: "corp\\admin")
+        #expect(store.password(for: "corp\\admin") == nil)
+    }
+}
+
+@Suite struct SignInGateTests {
+    private let account = "corp\\admin"
+
+    @Test func unprovenPasswordIsTriedOnOneServerFirst() {
+        var gate = SignInGate<Int>()
+        #expect(gate.request([1, 2, 3, 4], account: account) == [1])
+        #expect(gate.isWaiting(2) && gate.isWaiting(3) && gate.isWaiting(4))
+        #expect(!gate.isWaiting(1))
+        // Asking again while the trial is in flight starts nothing more.
+        #expect(gate.request([5], account: account) == [])
+        #expect(gate.request([1, 2], account: account) == [])
+    }
+
+    @Test func restStartOnceTheTrialSignsIn() {
+        var gate = SignInGate<Int>()
+        _ = gate.request([1, 2, 3], account: account)
+        #expect(gate.established(1, account: account) == [2, 3])
+        #expect(!gate.isWaiting(2))
+        // The password is now proven, so later requests start straight away.
+        #expect(gate.request([4, 5], account: account) == [4, 5])
+    }
+
+    @Test func refusalStartsNothingElse() {
+        var gate = SignInGate<Int>()
+        _ = gate.request([1, 2, 3, 4, 5, 6], account: account)
+        #expect(gate.refuse(account: account) == [2, 3, 4, 5, 6])
+        #expect(!gate.isWaiting(2))
+        #expect(gate.refused.contains(account))
+        // The trial ending afterwards must not promote anyone.
+        #expect(gate.endedWithoutSigningIn(1, account: account) == [])
+        // And nothing starts until the password is entered again.
+        #expect(gate.request([2, 3], account: account) == [])
+    }
+
+    @Test func newPasswordIsTriedOnOneServerAgain() {
+        var gate = SignInGate<Int>()
+        _ = gate.request([1, 2], account: account)
+        gate.refuse(account: account)
+        gate.passwordChanged(account: account)
+        #expect(gate.request([1, 2], account: account) == [1])
+    }
+
+    @Test func refusalOfAProvenPasswordUnprovesIt() {
+        var gate = SignInGate<Int>()
+        _ = gate.request([1], account: account)
+        _ = gate.established(1, account: account)
+        gate.refuse(account: account)
+        gate.passwordChanged(account: account)
+        #expect(gate.request([2, 3], account: account) == [2])
+    }
+
+    @Test func unreachableTrialHandsOverToTheNextServer() {
+        var gate = SignInGate<Int>()
+        _ = gate.request([1, 2, 3], account: account)
+        // Server 1 is down: that proves nothing, so server 2 becomes the trial, alone.
+        #expect(gate.endedWithoutSigningIn(1, account: account) == [2])
+        #expect(gate.isWaiting(3))
+        #expect(gate.established(2, account: account) == [3])
+    }
+
+    @Test func accountsAreIndependent() {
+        var gate = SignInGate<Int>()
+        #expect(gate.request([1, 2], account: "a") == [1])
+        #expect(gate.request([3, 4], account: "b") == [3])
+        gate.refuse(account: "a")
+        #expect(gate.established(3, account: "b") == [4])
+    }
+
+    @Test func cancelledServersNeverStart() {
+        var gate = SignInGate<Int>()
+        _ = gate.request([1, 2, 3], account: account)
+        gate.cancelWaiting([2])
+        #expect(gate.established(1, account: account) == [3])
+    }
+
+    @Test func endOfANonTrialSessionChangesNothing() {
+        var gate = SignInGate<Int>()
+        _ = gate.request([1, 2], account: account)
+        #expect(gate.endedWithoutSigningIn(99, account: account) == [])
+        #expect(gate.isWaiting(2))
+    }
+}
+
+@Suite struct EditingTests {
+    /// Writes the sample to a temporary file, so edits can be saved and read back.
+    private func editableSample() throws -> (file: RDGNode, url: URL) {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("ergordp-test-\(UUID().uuidString).rdg")
+        try sampleRDG.write(to: url)
+        return (try RDGParser.parse(contentsOf: url), url)
+    }
+
+    private func group(_ file: RDGNode, _ name: String) throws -> RDGNode {
+        try #require(file.allNodes.first { $0.kind == .group && $0.name == name })
+    }
+
+    @Test func addedServerSurvivesSaveAndReload() throws {
+        let (file, url) = try editableSample()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let hosts = try group(file, "Hosts")
+        let added = try hosts.addServer(address: " 192.0.2.50 ", displayName: "HV03", comment: "New hypervisor")
+        #expect(added.name == "192.0.2.50")
+        #expect(added.resolveLogon().logon?.account == "corp\\admin")
+        try file.save()
+
+        let reloaded = try RDGParser.parse(contentsOf: url)
+        let server = try server(reloaded, "192.0.2.50")
+        #expect(server.title == "HV03")
+        #expect(server.comment == "New hypervisor")
+        #expect(server.path == ["Example", "Datacentre", "Hosts", "HV03"])
+        // It inherits the group's account like its neighbours.
+        #expect(server.resolveLogon().logon?.account == "corp\\admin")
+        #expect(reloaded.servers.count == file.servers.count)
+    }
+
+    @Test func savingKeepsWhatErgoRDPDoesNotUnderstand() throws {
+        let (file, url) = try editableSample()
+        defer { try? FileManager.default.removeItem(at: url) }
+        try group(file, "Hosts").addServer(address: "192.0.2.51")
+        try file.save()
+        let text = try String(contentsOf: url, encoding: .utf8)
+        // Encrypted passwords, profiles and RDCMan's own bookkeeping are all still there.
+        #expect(text.contains("AQAAANCMnd8BFdERjHoAwE/Cl+sBAAAA"))
+        #expect(text.contains("credentialsProfile"))
+        #expect(text.contains("<connected"))
+        #expect(text.contains("programVersion=\"3.1\""))
+        #expect(text.contains("gw.example.com"))
+    }
+
+    @Test func settingAnAccountOnAGroupAppliesToItsServers() throws {
+        let (file, url) = try editableSample()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let hosts = try group(file, "Hosts")
+        try hosts.setLogon(.account(userName: "svc-hyperv", domain: "corp"))
+        #expect(try server(file, "192.0.2.10").resolveLogon().logon?.account == "corp\\svc-hyperv")
+        try file.save()
+
+        let reloaded = try RDGParser.parse(contentsOf: url)
+        let logon = try #require(try server(reloaded, "192.0.2.10").resolveLogon().logon)
+        #expect(logon.account == "corp\\svc-hyperv")
+        #expect(logon.definedOn == "Hosts")
+        // No password is ever written by ErgoRDP.
+        let text = try String(contentsOf: url, encoding: .utf8)
+        #expect(text.contains("<password></password>") || text.contains("<password/>") || text.contains("<password />"))
+    }
+
+    @Test func returningToInheritRestoresTheParentAccount() throws {
+        let (file, url) = try editableSample()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let hosts = try group(file, "Hosts")
+        try hosts.setLogon(.account(userName: "someone", domain: "else"))
+        try hosts.setLogon(.inherit)
+        try file.save()
+        let reloaded = try RDGParser.parse(contentsOf: url)
+        #expect(try server(reloaded, "192.0.2.10").resolveLogon().logon?.account == "corp\\admin")
+    }
+
+    @Test func overridingOneServerLeavesItsNeighboursAlone() throws {
+        let (file, url) = try editableSample()
+        defer { try? FileManager.default.removeItem(at: url) }
+        try server(file, "192.0.2.10").setLogon(.account(userName: "local-admin", domain: ""))
+        try file.save()
+        let reloaded = try RDGParser.parse(contentsOf: url)
+        #expect(try server(reloaded, "192.0.2.10").resolveLogon().logon?.account == "local-admin")
+        #expect(try server(reloaded, "192.0.2.11").resolveLogon().logon?.account == "corp\\admin")
+    }
+
+    @Test func renamingAndRemoving() throws {
+        let (file, url) = try editableSample()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let target = try server(file, "192.0.2.10")
+        try target.update(name: "192.0.2.99", displayName: "", comment: nil)
+        try server(file, "198.51.100.5").remove()
+        try group(file, "Datacentre").update(name: "DC One")
+        try file.save()
+
+        let reloaded = try RDGParser.parse(contentsOf: url)
+        let renamed = try server(reloaded, "192.0.2.99")
+        #expect(renamed.title == "192.0.2.99")
+        #expect(renamed.comment == nil)
+        #expect(!reloaded.servers.contains { $0.name == "198.51.100.5" })
+        #expect(!reloaded.servers.contains { $0.name == "192.0.2.10" })
+        #expect(reloaded.children.first?.title == "DC One")
+    }
+
+    @Test func groupsHoldServersOrGroupsButNotBoth() throws {
+        let (file, url) = try editableSample()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let datacentre = try group(file, "Datacentre") // holds the group "Hosts"
+        let hosts = try group(file, "Hosts")           // holds servers
+        #expect(!datacentre.canAddServer)
+        #expect(datacentre.canAddGroup)
+        #expect(hosts.canAddServer)
+        #expect(!hosts.canAddGroup)
+        #expect(throws: RDGEditError.self) { try datacentre.addServer(address: "192.0.2.77") }
+        #expect(throws: RDGEditError.self) { try hosts.addGroup(name: "Nested") }
+        #expect(throws: RDGEditError.emptyName) { try hosts.addServer(address: "   ") }
+    }
+
+    @Test func newFileCanBeFilledAndReloaded() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("ergordp-test-\(UUID().uuidString).rdg")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let file = try RDGNode.newFile(name: "Home lab", at: url)
+        let group = try file.addGroup(name: "Servers")
+        try group.setLogon(.account(userName: "admin", domain: "LAB"))
+        try group.addServer(address: "10.0.0.5", displayName: "NAS")
+        try file.save()
+
+        let reloaded = try RDGParser.parse(contentsOf: url)
+        #expect(reloaded.title == "Home lab")
+        #expect(reloaded.servers.map(\.title) == ["NAS"])
+        #expect(reloaded.servers.first?.resolveLogon().logon?.account == "LAB\\admin")
+    }
+}

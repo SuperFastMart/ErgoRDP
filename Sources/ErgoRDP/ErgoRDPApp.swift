@@ -1,0 +1,117 @@
+import AppKit
+import SwiftUI
+import ErgoRDPCore
+import UniformTypeIdentifiers
+
+extension UTType {
+    /// Remote Desktop Connection Manager connection file. Declared in Info.plist.
+    static let rdg = UTType(importedAs: "com.microsoft.rdcman.rdg", conformingTo: .xml)
+}
+
+@main
+struct ErgoRDPApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+    @StateObject private var state = AppState.shared
+    @StateObject private var updater = Updater.shared
+
+    var body: some Scene {
+        Window("ErgoRDP", id: "main") {
+            ContentView()
+                .environmentObject(state)
+                .frame(minWidth: 760, minHeight: 460)
+        }
+        .defaultSize(width: 980, height: 640)
+        .commands {
+            CommandGroup(after: .appInfo) {
+                Button("Check for Updates…") { updater.checkForUpdates() }
+                    .disabled(!updater.canCheck)
+            }
+            CommandGroup(replacing: .newItem) {
+                Button("New Server…") { state.requestNewServer() }
+                    .keyboardShortcut("n")
+                Button("New Group…") { state.requestNewGroup() }
+                    .keyboardShortcut("n", modifiers: [.command, .shift])
+                Button("New Connection File…") { state.editor = .newFile }
+                Divider()
+                Button("Import RDCMan File…") { state.chooseFilesToImport() }
+                    .keyboardShortcut("o")
+            }
+            CommandMenu("Connection") {
+                Button("Connect") {
+                    if let node = state.selectedNode { state.connect(node) }
+                }
+                .keyboardShortcut(.return, modifiers: .command)
+                .disabled(state.selectedNode == nil)
+
+                Button("Disconnect") {
+                    if let node = state.selectedNode { state.disconnect(node) }
+                }
+                .keyboardShortcut("d")
+                .disabled(state.selectedNode.map { state.liveSessionCount(in: $0) == 0 } ?? true)
+
+                Divider()
+
+                Button("Disconnect All Sessions") { state.disconnectAll() }
+                    .disabled(state.liveSessionCount == 0)
+            }
+        }
+
+        Settings {
+            SettingsView()
+                .environmentObject(state)
+        }
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        // A session that exits while ErgoRDP is still writing to it must not take the app down.
+        signal(SIGPIPE, SIG_IGN)
+        raiseOpenFileLimit()
+    }
+
+    /// macOS starts apps with room for 256 open files. Each embedded session holds around 60
+    /// (FreeRDP's events are pipes), so without this a fifth session could not start.
+    private func raiseOpenFileLimit() {
+        var limit = rlimit()
+        guard getrlimit(RLIMIT_NOFILE, &limit) == 0 else { return }
+        // The kernel refuses a soft limit above OPEN_MAX even when the hard limit says "unlimited".
+        let wanted = min(limit.rlim_max, rlim_t(OPEN_MAX))
+        guard limit.rlim_cur < wanted else { return }
+        limit.rlim_cur = wanted
+        setrlimit(RLIMIT_NOFILE, &limit)
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // `ErgoRDP --connect "Server A,Group B"` opens those sessions at launch.
+        let arguments = CommandLine.arguments
+        if let index = arguments.firstIndex(of: "--connect"), index + 1 < arguments.count {
+            let names = arguments[index + 1].components(separatedBy: ",")
+            Task { @MainActor in AppState.shared.connect(named: names) }
+        }
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        let files = urls.filter { $0.pathExtension.lowercased() == "rdg" }
+        Task { @MainActor in AppState.shared.importFiles(files) }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        true
+    }
+
+    @MainActor
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let count = AppState.shared.liveSessionCount
+        guard count > 0 else { return .terminateNow }
+
+        let alert = NSAlert()
+        alert.messageText = count == 1 ? "Disconnect 1 session and quit?" : "Disconnect \(count) sessions and quit?"
+        alert.informativeText = "Quitting ErgoRDP closes its remote desktop windows. Programs on the remote machines keep running."
+        alert.addButton(withTitle: "Disconnect and Quit")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return .terminateCancel }
+        AppState.shared.disconnectAll()
+        return .terminateNow
+    }
+}
