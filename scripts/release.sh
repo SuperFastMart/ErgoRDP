@@ -36,7 +36,7 @@ fi
 ./scripts/test.sh
 ./scripts/build-app.sh "$version"
 
-app="build/$app_name.app"
+app="$build_dir/$app_name.app"
 rm -rf dist
 mkdir -p dist/feed
 zip="dist/$app_name-$version.zip"

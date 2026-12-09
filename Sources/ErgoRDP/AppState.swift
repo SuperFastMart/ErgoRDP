@@ -65,6 +65,8 @@ final class AppState: ObservableObject {
     /// Sessions shown inside ErgoRDP's window, by server.
     private var embedded: [UUID: (remote: RemoteSession, view: SessionView)] = [:]
     private var nextEmbeddedToken: Int32 = -1
+    /// Sessions being closed in order to open them again.
+    private var reconnecting: Set<UUID> = []
     /// Size of the area sessions are shown in, in points, as last laid out.
     var sessionAreaSize = CGSize(width: 1000, height: 640)
     private var clipboardTimer: Timer?
@@ -802,10 +804,40 @@ final class AppState: ObservableObject {
         if wasConnecting, info.authFailure == nil, let key = info.accountKey {
             gate.endedWithoutSigningIn(id, account: key).forEach(launch)
         }
+
+        if reconnecting.remove(id) != nil, info.disconnectRequested {
+            DispatchQueue.main.async {
+                guard let server = self.nodesByID[id] else { return }
+                // Connecting shows the server; keep the user where they were.
+                let shown = self.selection
+                self.connect(server)
+                self.selection = shown
+            }
+        }
+    }
+
+    /// Some settings only take effect when a session starts. Offers to restart the open ones.
+    func offerReconnectForNewSetting() {
+        // Asked from a settings switch as it changes; wait until that has finished.
+        DispatchQueue.main.async {
+            let open = self.embedded.keys.filter { self.sessions[$0]?.isLive == true }
+            guard !open.isEmpty else { return }
+            let ask = NSAlert()
+            ask.messageText = open.count == 1 ? "Reconnect the open session?" : "Reconnect the \(open.count) open sessions?"
+            ask.informativeText = "This setting applies to sessions when they start. Programs on the remote machines keep running."
+            ask.addButton(withTitle: "Reconnect Now")
+            ask.addButton(withTitle: "Later")
+            guard ask.runModal() == .alertFirstButtonReturn else { return }
+            for id in open where self.embedded[id] != nil {
+                self.reconnecting.insert(id)
+                self.terminate(id)
+            }
+        }
     }
 
     func disconnect(_ node: RDGNode) {
         let servers = node.servers
+        reconnecting.subtract(servers.map(\.id))
         // First make sure nothing in this group starts later, then close what is open.
         gate.cancelWaiting(Set(servers.map(\.id)))
         servers.forEach { terminate($0.id) }
@@ -813,6 +845,7 @@ final class AppState: ObservableObject {
     }
 
     func disconnectAll() {
+        reconnecting.removeAll()
         gate.cancelAllWaiting()
         Array(embedded.keys).forEach(terminate)
         objectWillChange.send()

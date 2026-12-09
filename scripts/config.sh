@@ -19,3 +19,7 @@ signing_dir="${ERGORDP_SIGNING_DIR:-$HOME/Library/Application Support/ErgoRDP/Si
 signing_keychain="$signing_dir/ergordp-signing.keychain-db"
 signing_identity="ErgoRDP Local Signing"
 update_private_key="$signing_dir/sparkle-ed25519-private-key"
+
+# Where build-app.sh puts the app. Set ERGORDP_BUILD_DIR to build somewhere else, for example
+# while a copy from ./build is open: rebuilding in place would pull it out from under itself.
+build_dir="${ERGORDP_BUILD_DIR:-build}"

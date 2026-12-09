@@ -161,6 +161,7 @@ struct SetPasswordSheet: View {
 }
 
 struct GeneralSettings: View {
+    @EnvironmentObject private var state: AppState
     @ObservedObject private var updater = Updater.shared
     @AppStorage("fullResolution") private var fullResolution = true
     @AppStorage("shareClipboard") private var shareClipboard = true
@@ -193,23 +194,26 @@ struct GeneralSettings: View {
                 Toggle("Share the clipboard with sessions", isOn: $shareClipboard)
                 Toggle("Copy and paste files as well as text", isOn: $fileClipboard)
                     .disabled(!shareClipboard)
-                Text("What you copy on the Mac is offered to the session you are looking at, and what you copy there comes back to the Mac. That server can read it without you pasting, and can replace what the Mac’s clipboard holds. With files on, it can likewise read any file or folder you have copied. Sessions in the background get nothing, and passwords copied from a password manager are not shared. Applies to sessions you start from now on.")
+                Text("Shared only with the session in front. A server can read what it is offered without you pasting.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
             Section("Security") {
                 Toggle("Ask before trusting a server’s certificate the first time", isOn: $askNewCertificates)
-                Text("Off: ErgoRDP remembers each server’s certificate the first time it connects. Either way it stops and asks if a server later presents a different one, and it only ever signs in with Network Level Authentication, so a password is never handed to a server that has not proved it already knows it.")
+                Text("ErgoRDP always asks if a server’s certificate changes.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
             Section("Display") {
                 Toggle("Use the full resolution of Retina displays", isOn: $fullResolution)
-                Text("Sharper, with Windows enlarging text and controls to match. Turn off if a server shows everything very small (older Windows versions cannot enlarge to suit).")
+                Text("Turn off if a server shows everything very small.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
+        // These take effect when a session starts, so offer to restart the open ones.
+        .onChange(of: shareClipboard) { _, _ in state.offerReconnectForNewSetting() }
+        .onChange(of: fileClipboard) { _, _ in state.offerReconnectForNewSetting() }
     }
 }

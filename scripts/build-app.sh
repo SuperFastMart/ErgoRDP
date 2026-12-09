@@ -9,7 +9,7 @@ cd "$(dirname "$0")/.."
 source scripts/config.sh
 
 version="${1:-0.0.0}"
-app="build/$app_name.app"
+app="$build_dir/$app_name.app"
 
 # Bundle FreeRDP into the app unless Homebrew's is being used instead. build-deps.sh returns
 # at once when what it builds is already there and current.
