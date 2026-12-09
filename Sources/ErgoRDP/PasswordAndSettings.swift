@@ -47,9 +47,11 @@ struct PasswordSheet: View {
     private var explanation: String {
         switch prompt.servers.count {
         case 0: return "Used for every server that signs in with this account."
-        case 1: return "To connect to \(prompt.servers[0].title)."
+        case 1: return "To connect to \(prompt.servers[0].titleAndAddress)."
         default:
-            return "To connect to \(prompt.servers.count) servers. ErgoRDP signs in to one first and opens the rest only once that works, so a mistyped password cannot lock the account."
+            let shown = prompt.servers.prefix(4).map(\.titleAndAddress).joined(separator: ", ")
+            let rest = prompt.servers.count > 4 ? " and \(prompt.servers.count - 4) more" : ""
+            return "To connect to \(prompt.servers.count) servers: \(shown)\(rest). ErgoRDP signs in to one first and opens the rest only once that works, so a mistyped password cannot lock the account."
         }
     }
 
@@ -159,14 +161,11 @@ struct SetPasswordSheet: View {
 }
 
 struct GeneralSettings: View {
-    @EnvironmentObject private var state: AppState
     @ObservedObject private var updater = Updater.shared
-    @AppStorage("freerdpPath") private var freerdpPath = ""
-    @AppStorage("defaultWidth") private var defaultWidth = 1600
-    @AppStorage("defaultHeight") private var defaultHeight = 900
-    @AppStorage("separateWindows") private var separateWindows = false
     @AppStorage("fullResolution") private var fullResolution = true
+    @AppStorage("shareClipboard") private var shareClipboard = true
     @AppStorage("fileClipboard") private var fileClipboard = false
+    @AppStorage("askNewCertificates") private var askNewCertificates = false
 
     var body: some View {
         Form {
@@ -190,15 +189,17 @@ struct GeneralSettings: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            Section("Sessions") {
-                Toggle("Open each session in its own window", isOn: $separateWindows)
-                Text("Off: sessions appear inside ErgoRDP, where the server’s details are. On: each session opens in a window of the FreeRDP app. Applies to sessions you start from now on.")
+            Section("Clipboard") {
+                Toggle("Share the clipboard with sessions", isOn: $shareClipboard)
+                Toggle("Copy and paste files as well as text", isOn: $fileClipboard)
+                    .disabled(!shareClipboard)
+                Text("What you copy on the Mac is offered to the session you are looking at, and what you copy there comes back to the Mac. That server can read it without you pasting, and can replace what the Mac’s clipboard holds. With files on, it can likewise read any file or folder you have copied. Sessions in the background get nothing, and passwords copied from a password manager are not shared. Applies to sessions you start from now on.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
-            Section("Clipboard") {
-                Toggle("Copy and paste files as well as text", isOn: $fileClipboard)
-                Text("Off: only text is shared with sessions. On: a file or folder copied on one side can be pasted on the other. A server you are connected to can read any file you have copied on the Mac, even if you never paste it there. Applies to sessions you start from now on.")
+            Section("Security") {
+                Toggle("Ask before trusting a server’s certificate the first time", isOn: $askNewCertificates)
+                Text("Off: ErgoRDP remembers each server’s certificate the first time it connects. Either way it stops and asks if a server later presents a different one, and it only ever signs in with Network Level Authentication, so a password is never handed to a server that has not proved it already knows it.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
@@ -207,25 +208,6 @@ struct GeneralSettings: View {
                 Text("Sharper, with Windows enlarging text and controls to match. Turn off if a server shows everything very small (older Windows versions cannot enlarge to suit).")
                     .font(.callout)
                     .foregroundStyle(.secondary)
-            }
-            Section("Separate windows") {
-                HStack {
-                    TextField("Width", value: $defaultWidth, format: .number.grouping(.never))
-                        .frame(width: 140)
-                    Text("×")
-                    TextField("Height", value: $defaultHeight, format: .number.grouping(.never))
-                        .labelsHidden()
-                        .frame(width: 70)
-                }
-                Text("Starting size of a separate window when the .rdg file does not set one. Sessions inside ErgoRDP always fit the space they have.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
-            Section("FreeRDP app (separate windows only)") {
-                TextField("Location", text: $freerdpPath, prompt: Text("Found automatically"))
-                Text(state.freeRDPURL.map { "Using \($0.path)" } ?? "Not found. Install it with “brew install freerdp”.")
-                    .font(.callout)
-                    .foregroundStyle(state.freeRDPURL == nil ? Color.red : Color.secondary)
             }
         }
         .formStyle(.grouped)

@@ -128,7 +128,10 @@ extension AppState {
     func setCredentials(for node: RDGNode, choice: LogonChoice, password: String) -> Bool {
         let worked = change(node) { try node.setLogon(choice) }
         if worked, !password.isEmpty, case .account(let userName, let domain) = choice {
-            setPassword(password, for: ResolvedLogon(userName: userName, domain: domain), save: true)
+            let logon = ResolvedLogon(userName: userName, domain: domain)
+            setPassword(password, for: logon, save: true)
+            // Typed for this file, so it may use the saved password from now on.
+            allowSavedPassword(logon.accountKey, in: node)
         }
         return worked
     }

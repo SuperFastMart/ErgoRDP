@@ -218,7 +218,7 @@ struct FieldName: View {
     }
 }
 
-/// "ring\admin — set on group X · password saved"
+/// "EXAMPLE\admin — set on group X · password saved"
 struct LogonSummary: View {
     @EnvironmentObject private var state: AppState
     let node: RDGNode

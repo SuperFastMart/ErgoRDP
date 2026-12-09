@@ -1,25 +1,66 @@
-# ErgoRDP
+<p align="center">
+  <img src="docs/icon.png" width="128" height="128" alt="">
+</p>
 
-A native remote desktop manager for Apple Silicon Macs, for people who keep a
-long list of Windows machines and miss the way Remote Desktop Connection
-Manager (RDCMan) organises them.
+<h1 align="center">ErgoRDP</h1>
+
+<p align="center">
+  A native remote desktop manager for Apple Silicon Macs, for people who keep<br>
+  a long list of Windows machines and miss the way RDCMan organises them.
+</p>
+
+<p align="center">
+  <a href="https://github.com/SuperFastMart/ErgoRDP/releases/latest"><img src="https://img.shields.io/github/v/release/SuperFastMart/ErgoRDP?label=release" alt="Latest release"></a>
+  <img src="https://img.shields.io/badge/macOS-14%2B-informational" alt="macOS 14 or later">
+  <img src="https://img.shields.io/badge/Apple%20Silicon-only-informational" alt="Apple Silicon only">
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/SuperFastMart/ErgoRDP" alt="MIT licence"></a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/SuperFastMart/ErgoRDP/releases/latest"><b>Download</b></a> ·
+  <a href="#install">Install</a> ·
+  <a href="#moving-from-rdcman">Moving from RDCMan</a> ·
+  <a href="#security">Security</a> ·
+  <a href="#build-from-source">Build from source</a>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/groups-dark.png">
+    <img src="docs/groups-light.png" width="800" alt="The ErgoRDP window: a tree of groups and servers on the left, and the selected group's servers on the right with a Connect All button.">
+  </picture>
+</p>
+
+## What it does
 
 - **One tree for every server.** Groups inside groups, with search.
 - **Credentials set on a folder.** Set an account once on a group and every
   server beneath it signs in with it, unless it sets its own.
 - **Sessions inside the window.** Click a server and its desktop opens in the
   main window; switch between open sessions from the sidebar.
-- **Opens your existing `.rdg` files.** Import the file RDCMan saved and carry
-  on. Servers, groups and accounts you add are saved back in the same format.
+- **Opens your existing `.rdg` files.** Import the file Remote Desktop
+  Connection Manager (RDCMan) saved and carry on. Servers, groups and accounts
+  you add are saved back in the same format.
 - **Connect a whole group at once**, with a guard against account lockouts: a
   password that has not worked yet is tried on one server before the rest.
 - **Passwords stay in the macOS Keychain.** They are never written to the
   `.rdg` file.
 - **Copy and paste between the Mac and a session.** Text always; files and
   folders too if you switch that on in Settings.
+- **Keeps itself up to date**, and checks every update's signature before
+  installing it.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/server-dark.png">
+    <img src="docs/server-light.png" width="800" alt="A server selected in ErgoRDP, showing that it signs in with an account inherited from the Production group.">
+  </picture>
+  <br>
+  <sub>A server signs in with the account set on the group above it.</sub>
+</p>
 
 ErgoRDP is an early release. It is used daily by its author, but expect rough
-edges.
+edges. [Report what breaks.](https://github.com/SuperFastMart/ErgoRDP/issues)
 
 ## Install
 
@@ -54,6 +95,54 @@ day and offers to install it; **Settings ▸ General** has switches to stop the
 checks or to install updates without asking, and **ErgoRDP ▸ Check for
 Updates…** checks straight away. Every update is verified against a signature
 before it is installed.
+
+## Security
+
+ErgoRDP holds the passwords to your servers, so this is what it does with them
+and where the limits are.
+
+- **Passwords are kept only in the macOS Keychain.** Never in the `.rdg`
+  file, the app's settings or its logs. The Keychain releases them to ErgoRDP's
+  signature alone, and the app runs with the hardened runtime so other software
+  cannot load itself into ErgoRDP to borrow that signature.
+- **It only signs in with Network Level Authentication (NLA).** With the older
+  kinds of RDP security the password is simply sent to whatever answers at the
+  address. With NLA the server first has to prove it already knows the
+  password. A server that does not offer NLA is refused.
+- **A changed server certificate stops the connection and asks.** A server's
+  certificate is remembered the first time you connect; **Settings ▸ General**
+  can make ErgoRDP ask that first time too.
+- **A saved password is only used with the connection file you entered it
+  for.** If you import a file from someone else that names one of your
+  accounts, ErgoRDP asks before using the saved password, and shows the real
+  addresses it would be sent to, not just the display names.
+- **The clipboard goes to the session in front and nowhere else.** Sessions in
+  the background are not told what you copy and cannot change the Mac's
+  clipboard. Passwords copied from a password manager are not shared. Files
+  are only shared if you switch that on, and the whole thing can be switched
+  off.
+- **Nothing else on the Mac is shared.** No drives, folders, printers, smart
+  cards or microphone are ever redirected to a server.
+- **Connection files are treated as untrusted.** Nothing in a `.rdg` file can
+  add options to a connection, and files built to crash or stall a reader are
+  refused.
+- **Updates are signed.** The app checks the update feed and each download
+  against a key built into it before unpacking anything.
+
+What it cannot do for you:
+
+- **A server you sign in to receives your password.** That is how Remote
+  Desktop sign-in works once the server has proved itself, so only connect an
+  account to servers you would trust with it.
+- **ErgoRDP is not signed through Apple.** There is no Apple Developer ID and
+  no notarisation, which is why macOS warns on first launch. You are trusting
+  this repository's signature instead.
+- **Sign-in uses NTLM.** Kerberos and smart cards are not supported, so it will
+  not connect where NTLM is switched off.
+- **Software already running as you on the Mac** is beyond what any app can
+  fully defend against.
+
+Found a problem? Please report it privately: see [SECURITY.md](SECURITY.md).
 
 ## Build from source
 

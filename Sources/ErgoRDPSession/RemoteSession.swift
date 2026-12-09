@@ -170,7 +170,15 @@ public final class RemoteSession {
         }
 
         let strings = arguments.map { strdup($0) }
-        defer { strings.forEach { free($0) } }
+        // The arguments can include a password: clear these copies before letting them go.
+        defer {
+            for string in strings {
+                guard let string else { continue }
+                let length = strlen(string)
+                _ = memset_s(string, length, 0, length)
+                free(string)
+            }
+        }
         let pointers = strings.map { UnsafePointer<CChar>($0) }
         handle = pointers.withUnsafeBufferPointer { buffer in
             ergordp_session_start(buffer.baseAddress, Int32(buffer.count), &callbacks, fileClipboard)

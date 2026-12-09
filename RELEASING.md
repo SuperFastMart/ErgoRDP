@@ -52,6 +52,19 @@ The public half of the update key is `update_public_key` in
 
 Version numbers must go up: the app only installs a version higher than its own.
 
+4. If the release fixes a security problem, raise `oldest_allowed` in
+   `install.sh` to its version and push, so the Terminal installer refuses
+   anything older.
+
+Do not edit `appcast.xml` by hand. The app requires the feed to be signed, and
+`release.sh` signs it as it writes it; any change afterwards makes every
+installed copy refuse it.
+
+`build-app.sh` stops if the finished app contains a path from the machine it
+was built on. If that fires after a change to how things are built, find what
+recorded the path rather than removing the check: releases must not carry the
+publisher's account name.
+
 ## What a release is not (yet)
 
 Releases are signed with a self-made certificate, not an Apple Developer ID,
@@ -66,6 +79,7 @@ existing users would be asked for each saved password once more.
 
 ## Updating FreeRDP or OpenSSL
 
-Change the version and checksum at the top of `scripts/build-deps.sh`, delete
-`vendor/`, and build again. Connect to a real Windows machine before releasing:
+Change the version and checksum at the top of `scripts/build-deps.sh` and build
+again (the script rebuilds when they change; raise `recipe` there if you change
+how they are built instead). Connect to a real Windows machine before releasing:
 the automated tests do not cover the protocol engine.

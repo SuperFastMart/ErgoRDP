@@ -15,16 +15,11 @@ struct SessionInfo {
     var title: String
     var accountKey: String?
     var state: State
-    /// Identifies this attempt, so a late report from an earlier one is ignored. For a session in
-    /// a separate window it is FreeRDP's process ID; for an embedded session, a negative counter.
+    /// Identifies this attempt, so a late report from an earlier one is ignored.
     var pid: Int32
-    /// Shown inside ErgoRDP's window rather than in FreeRDP's own.
-    var isEmbedded = false
     var log: [String] = []
-    var partialLine = ""
     var authFailure: String?
     var lastError: String?
-    var lastLineWasError = false
     /// Set when the user asked for the disconnect, so it is not reported as a failure.
     var disconnectRequested = false
     /// FreeRDP is asking, in its own window, whether to trust a server's new certificate.
@@ -67,16 +62,24 @@ final class AppState: ObservableObject {
 
     private var nodesByID: [UUID: RDGNode] = [:]
     private var promptQueue: [PasswordPrompt] = []
-    private var processes: [UUID: Process] = [:]
     /// Sessions shown inside ErgoRDP's window, by server.
     private var embedded: [UUID: (remote: RemoteSession, view: SessionView)] = [:]
     private var nextEmbeddedToken: Int32 = -1
     /// Size of the area sessions are shown in, in points, as last laid out.
     var sessionAreaSize = CGSize(width: 1000, height: 640)
     private var clipboardTimer: Timer?
-    private var clipboardChangeCount = NSPasteboard.general.changeCount
+    /// The pasteboard change each session last gave or was given, so nothing is offered twice.
+    private var clipboardSeen: [UUID: Int] = [:]
+    /// What a session copied while it was not in front, kept until it is, with the pasteboard
+    /// change at the time.
+    private var waitingRemoteClip: [UUID: (clip: RemoteClip, change: Int)] = [:]
     /// The pasteboard change that put a session's files on it, so they are not offered back.
     private var remoteFilesChangeCount = -1
+
+    private enum RemoteClip {
+        case text(String)
+        case files
+    }
     /// Holds sessions back until an account's password is known to work. See `SignInGate`.
     private var gate = SignInGate<UUID>()
     /// Passwords the user chose not to save; kept until the app quits.
@@ -94,6 +97,10 @@ final class AppState: ObservableObject {
 
     private init() {
         loadLibrary()
+        grandfatherSavedPasswords()
+        NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
+            Task { @MainActor in AppState.shared.syncClipboard() }
+        }
         // When ErgoRDP's window stops being the one receiving keys, let go of any modifier keys
         // held down in a session, so none is left stuck on the remote machine.
         for name in [NSWindow.didResignKeyNotification, NSApplication.didResignActiveNotification] {
@@ -190,6 +197,11 @@ final class AppState: ObservableObject {
                 // Check the file is readable as .rdg before keeping a copy.
                 let data = try Data(contentsOf: url)
                 _ = try RDGParser.parse(data: data)
+                if files.contains(where: { $0.sourceURL?.lastPathComponent == name }) {
+                    guard confirmReplacing(name) else { continue }
+                    // The new contents are a different file as far as saved passwords go.
+                    revokeSavedPasswords(inFileNamed: name)
+                }
                 try FileManager.default.createDirectory(at: libraryURL, withIntermediateDirectories: true)
                 let destination = libraryURL.appendingPathComponent(name)
                 try data.write(to: destination, options: .atomic)
@@ -223,7 +235,18 @@ final class AppState: ObservableObject {
             sessions[node.id] = nil
         }
         files.removeAll { $0 === file }
+        revokeSavedPasswords(inFileNamed: url.lastPathComponent)
         if let selection, nodesByID[selection] == nil { self.selection = nil }
+    }
+
+    private func confirmReplacing(_ name: String) -> Bool {
+        let confirm = NSAlert()
+        confirm.alertStyle = .warning
+        confirm.messageText = "Replace “\(name)”?"
+        confirm.informativeText = "A connection file with this name is already in ErgoRDP. Importing this one replaces it. ErgoRDP will ask before using your saved passwords with the new file."
+        confirm.addButton(withTitle: "Cancel")
+        confirm.addButton(withTitle: "Replace")
+        return confirm.runModal() == .alertSecondButtonReturn
     }
 
     // MARK: - Tree
@@ -299,6 +322,75 @@ final class AppState: ObservableObject {
         return unsavedPasswords.password(for: accountKey) != nil || keychain.contains(accountKey)
     }
 
+    // MARK: - Which files may use a saved password
+
+    // A saved password is only used with a connection file that account's password was entered
+    // for. Passwords are saved per account, not per file, so without this a file from someone
+    // else could name one of your accounts and have ErgoRDP sign in to a server of its choosing
+    // with your saved password. The record lives in the app's settings: it guards against
+    // files, not against other software already running as you.
+
+    private static let passwordUseKey = "passwordUse"
+
+    private var passwordUse: [String: [String]] {
+        get { UserDefaults.standard.dictionary(forKey: Self.passwordUseKey) as? [String: [String]] ?? [:] }
+        set { UserDefaults.standard.set(newValue, forKey: Self.passwordUseKey) }
+    }
+
+    private func mayUseSavedPassword(_ accountKey: String, in node: RDGNode) -> Bool {
+        guard let name = node.root.sourceURL?.lastPathComponent else { return false }
+        return passwordUse[name]?.contains(accountKey) == true
+    }
+
+    func allowSavedPassword(_ accountKey: String, in node: RDGNode) {
+        guard let name = node.root.sourceURL?.lastPathComponent else { return }
+        var use = passwordUse
+        guard use[name]?.contains(accountKey) != true else { return }
+        use[name, default: []].append(accountKey)
+        passwordUse = use
+    }
+
+    private func revokeSavedPasswords(inFileNamed name: String) {
+        var use = passwordUse
+        use[name] = nil
+        passwordUse = use
+    }
+
+    /// The first launch of a version that keeps this record: the files already here are the
+    /// user's own, so they carry on working without questions.
+    private func grandfatherSavedPasswords() {
+        guard UserDefaults.standard.object(forKey: Self.passwordUseKey) == nil else { return }
+        var use: [String: [String]] = [:]
+        for file in files {
+            guard let name = file.sourceURL?.lastPathComponent else { continue }
+            use[name] = Array(Set(file.servers.compactMap { $0.resolveLogon().logon?.accountKey })).sorted()
+        }
+        passwordUse = use
+    }
+
+    /// Asks before a saved password is first used with a file, showing where it would be sent.
+    private func confirmSavedPasswordUse(_ logon: ResolvedLogon, servers: [RDGNode]) -> Bool {
+        guard let first = servers.first else { return false }
+        let file = first.root
+        var lines = servers.prefix(8).map { "•  " + $0.titleAndAddress }
+        if servers.count > 8 { lines.append("…and \(servers.count - 8) more") }
+        let confirm = NSAlert()
+        confirm.alertStyle = .warning
+        confirm.messageText = "Use your saved password for \(logon.account) with “\(file.title)”?"
+        confirm.informativeText = """
+            This connection file has not used that account in ErgoRDP before. Connecting signs in with it to:
+
+            \(lines.joined(separator: "\n"))
+
+            Continue only if this file is yours or from someone you trust, and you recognise these addresses.
+            """
+        confirm.addButton(withTitle: "Cancel")
+        confirm.addButton(withTitle: "Use Saved Password")
+        guard confirm.runModal() == .alertSecondButtonReturn else { return false }
+        allowSavedPassword(logon.accountKey, in: file)
+        return true
+    }
+
     /// Stores a newly entered password. A new password is unproven until a session works with it.
     func setPassword(_ password: String, for logon: ResolvedLogon, save: Bool) {
         let key = logon.accountKey
@@ -343,6 +435,8 @@ final class AppState: ObservableObject {
 
     func submitPrompt(_ answered: PasswordPrompt, password: String, save: Bool) {
         setPassword(password, for: answered.logon, save: save)
+        // Typed for these servers, so their file may use it from now on.
+        if let server = answered.servers.first { allowSavedPassword(answered.logon.accountKey, in: server) }
         showNextPrompt()
         start(answered.servers, account: answered.logon.accountKey)
     }
@@ -358,13 +452,6 @@ final class AppState: ObservableObject {
     }
 
     // MARK: - Connecting
-
-    var freeRDPURL: URL? {
-        var candidates: [String] = []
-        if let custom = UserDefaults.standard.string(forKey: "freerdpPath"), !custom.isEmpty { candidates.append(custom) }
-        candidates += ["/opt/homebrew/bin/sdl-freerdp", "/usr/local/bin/sdl-freerdp"]
-        return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }.map { URL(fileURLWithPath: $0) }
-    }
 
     /// Connects to servers or groups by title or address, as given to `--connect` on the command line.
     func connect(named names: [String]) {
@@ -390,20 +477,13 @@ final class AppState: ObservableObject {
 
     /// Connects to a server, or to every server under a group or file.
     func connect(_ node: RDGNode) {
-        guard !usesSeparateWindows || freeRDPURL != nil else {
-            alert = AlertInfo(
-                title: "FreeRDP is not installed",
-                message: "Separate session windows are opened by FreeRDP's own app. Install it with:\n\nbrew install freerdp\n\nor set its location in Settings."
-            )
-            return
-        }
         let servers = node.servers
         if node.kind == .server, sessions[node.id]?.isLive == true {
             bringToFront(node)
             return
         }
-        // An embedded session appears where the server's details are, so show that server.
-        if node.kind == .server, !usesSeparateWindows { selection = node.id }
+        // A session appears where the server's details are, so show that server.
+        if node.kind == .server { selection = node.id }
 
         var order: [String] = []
         var groups: [String: (logon: ResolvedLogon, servers: [RDGNode])] = [:]
@@ -424,12 +504,15 @@ final class AppState: ObservableObject {
             guard let (logon, group) = groups[key] else { continue }
             if gate.refused.contains(key) {
                 enqueue(PasswordPrompt(logon: logon, servers: group, reason: "The last sign-in with this account was refused. Enter the password again."))
-            } else if password(for: key) != nil {
-                start(group, account: key)
             } else if hasPassword(for: key) {
-                // A password is saved but macOS did not hand it over (the Keychain request was
-                // denied or dismissed). Ask for it here rather than starting without one.
-                enqueue(PasswordPrompt(logon: logon, servers: group, reason: "macOS did not let ErgoRDP read the saved password for this account. Enter it again."))
+                guard mayUseSavedPassword(key, in: node) || confirmSavedPasswordUse(logon, servers: group) else { continue }
+                if password(for: key) != nil {
+                    start(group, account: key)
+                } else {
+                    // A password is saved but macOS did not hand it over (the Keychain request was
+                    // denied or dismissed). Ask for it here rather than starting without one.
+                    enqueue(PasswordPrompt(logon: logon, servers: group, reason: "macOS did not let ErgoRDP read the saved password for this account. Enter it again."))
+                }
             } else {
                 enqueue(PasswordPrompt(logon: logon, servers: group, reason: nil))
             }
@@ -444,23 +527,12 @@ final class AppState: ObservableObject {
     private func launch(_ id: UUID) {
         guard let server = nodesByID[id] else { return }
         let logon = server.resolveLogon().logon
-        launch(server, logon: logon, password: logon.flatMap { password(for: $0.accountKey) })
+        // Without a password FreeRDP asks for one itself, naming the server.
+        let known = logon.flatMap { mayUseSavedPassword($0.accountKey, in: server) ? password(for: $0.accountKey) : nil }
+        launch(server, logon: logon, password: known)
     }
 
-    /// The older way of showing a session: in a window of FreeRDP's own app.
-    var usesSeparateWindows: Bool {
-        UserDefaults.standard.bool(forKey: "separateWindows")
-    }
-
-    private func launch(_ server: RDGNode, logon: ResolvedLogon?, password: String?) {
-        if usesSeparateWindows {
-            launchInSeparateWindow(server, logon: logon, password: password)
-        } else {
-            launchEmbedded(server, logon: logon, password: password)
-        }
-    }
-
-    // MARK: - Embedded sessions
+    // MARK: - Sessions
 
     func sessionView(for server: RDGNode) -> SessionView? {
         embedded[server.id]?.view
@@ -470,11 +542,19 @@ final class AppState: ObservableObject {
         embedded[server.id]?.remote.sendCtrlAltDelete()
     }
 
-    private func launchEmbedded(_ server: RDGNode, logon: ResolvedLogon?, password: String?) {
+    private func launch(_ server: RDGNode, logon: ResolvedLogon?, password: String?) {
         guard sessions[server.id]?.isLive != true else { return }
         let id = server.id
         let token = nextEmbeddedToken
         nextEmbeddedToken -= 1
+
+        guard FreeRDPCommand.isValidHost(server.name) else {
+            var info = SessionInfo(title: server.title, accountKey: logon?.accountKey, state: .connecting, pid: token)
+            info.lastError = "“\(server.name)” is not a server name or address ErgoRDP can connect to. Edit the server and check its address."
+            sessions[id] = info
+            finished(id, pid: token, exitCode: 255)
+            return
+        }
 
         // Ask for a remote desktop of exactly the pixels it will be shown in.
         let scale = SessionView.pixelScale(for: NSApp.mainWindow)
@@ -483,7 +563,13 @@ final class AppState: ObservableObject {
             height: Int(sessionAreaSize.height * scale),
             scalePercent: Int(scale * 100)
         )
-        let options = LaunchOptions(embeddedSize: size, keyboardLayout: KeyboardLayout.current)
+        let defaults = UserDefaults.standard
+        let options = LaunchOptions(
+            embeddedSize: size,
+            keyboardLayout: KeyboardLayout.current,
+            askAboutNewCertificates: defaults.bool(forKey: "askNewCertificates"),
+            shareClipboard: defaults.object(forKey: "shareClipboard") == nil || defaults.bool(forKey: "shareClipboard")
+        )
         var arguments = FreeRDPCommand.arguments(for: server, logon: logon, password: password, options: options)
         arguments.append("/timeout:\(Self.connectTimeout)")
 
@@ -497,15 +583,15 @@ final class AppState: ObservableObject {
         remote.onConnected = { [weak self, weak view] in
             view?.isConnected = true
             self?.markEstablished(id, pid: token, seenInLog: true)
-            self?.offerClipboard(to: id)
+            self?.syncClipboard()
         }
-        remote.onRemoteClipboard = { [weak self] text in self?.remoteClipboardChanged(text) }
-        remote.onRemoteFiles = { [weak self] in self?.remoteFilesOffered(by: id) }
+        remote.onRemoteClipboard = { [weak self] text in self?.received(.text(text), from: id) }
+        remote.onRemoteFiles = { [weak self] in self?.received(.files, from: id) }
         remote.onEnded = { [weak self, weak view] _, errorName, errorText in
             view?.isConnected = false
             self?.embeddedEnded(id, token: token, errorName: errorName, errorText: errorText)
         }
-        let title = server.title
+        let title = server.titleAndAddress
         remote.certificateHandler = { question in
             // Called on the session's thread, which waits here for the answer.
             DispatchQueue.main.sync { AppState.askAboutCertificate(question, server: title) }
@@ -515,13 +601,12 @@ final class AppState: ObservableObject {
         }
 
         var info = SessionInfo(title: server.title, accountKey: logon?.accountKey, state: .connecting, pid: token)
-        info.isEmbedded = true
         info.log = ["embedded: " + FreeRDPCommand.redacted(arguments).joined(separator: " ")]
         sessions[id] = info
         embedded[id] = (remote, view)
         trace(id)
 
-        if !remote.start(arguments: arguments, fileClipboard: UserDefaults.standard.bool(forKey: "fileClipboard")) {
+        if !remote.start(arguments: arguments, fileClipboard: defaults.bool(forKey: "fileClipboard")) {
             embedded[id] = nil
             sessions[id]?.lastError = "The session could not be started. ErgoRDP may have too many sessions open, or FreeRDP did not accept the connection settings."
             finished(id, pid: token, exitCode: 255)
@@ -533,10 +618,14 @@ final class AppState: ObservableObject {
     private func embeddedEnded(_ id: UUID, token: Int32, errorName: String, errorText: String) {
         guard var info = sessions[id], info.pid == token else { return }
         embedded[id] = nil
+        clipboardSeen[id] = nil
+        waitingRemoteClip[id] = nil
         info.log.append("ended: \(errorName.isEmpty ? "no error" : errorName) \(errorText)")
         if let refusal = FreeRDPOutcome.authFailure(in: errorName) {
             info.authFailure = refusal
             if let key = info.accountKey { gate.refuse(account: key) }
+        } else if errorName == "ERRCONNECT_SECURITY_NEGO_CONNECT_FAILED" {
+            info.lastError = "This server did not offer Network Level Authentication (NLA). ErgoRDP only signs in with NLA: without it, the password would be handed to whatever answers at the server’s address."
         } else if !errorText.isEmpty {
             info.lastError = errorText
         }
@@ -552,8 +641,10 @@ final class AppState: ObservableObject {
         let alert = NSAlert()
         alert.alertStyle = .warning
         if question.changed {
-            alert.messageText = "The certificate for “\(server)” has changed"
+            alert.messageText = "The certificate for \(server) has changed"
             alert.informativeText = """
+                Connecting to \(question.host), port \(question.port).
+
                 The server is presenting a different certificate from the one ErgoRDP remembered. Servers renew \
                 their certificates from time to time, but this can also mean something is intercepting the connection.
 
@@ -567,8 +658,8 @@ final class AppState: ObservableObject {
             alert.addButton(withTitle: "Trust New Certificate")
             alert.addButton(withTitle: "Connect Once")
         } else {
-            alert.messageText = "Trust the certificate for “\(server)”?"
-            alert.informativeText = "Issued to: \(question.commonName)\nIssued by: \(question.issuer)\n\nFingerprint:\n\(question.fingerprint)"
+            alert.messageText = "Trust the certificate for \(server)?"
+            alert.informativeText = "Connecting to \(question.host), port \(question.port).\n\nIssued to: \(question.commonName)\nIssued by: \(question.issuer)\n\nFingerprint:\n\(question.fingerprint)"
             alert.addButton(withTitle: "Cancel")
             alert.addButton(withTitle: "Trust")
             alert.addButton(withTitle: "Connect Once")
@@ -582,7 +673,7 @@ final class AppState: ObservableObject {
 
     private static func askForCredentials(server: String, forGateway: Bool, userName: String, domain: String) -> Credentials? {
         let alert = NSAlert()
-        alert.messageText = forGateway ? "Sign in to the gateway for “\(server)”" : "Sign in to “\(server)”"
+        alert.messageText = forGateway ? "Sign in to the gateway for \(server)" : "Sign in to \(server)"
         alert.informativeText = userName.isEmpty
             ? "No account is set for this server. Enter one as DOMAIN\\user, or just a user name."
             : "The server asked for the password for this account."
@@ -607,37 +698,47 @@ final class AppState: ObservableObject {
 
     // MARK: - Clipboard
 
-    /// While sessions are open, copied text is shared both ways, and copied files too when that
-    /// is switched on in Settings. The remote machine only reads the Mac's clipboard when
-    /// something is pasted there.
+    // While sessions are open, copied text is shared with the session in front, and copied files
+    // too when that is switched on in Settings. "In front" means the session being shown while
+    // ErgoRDP is the active app. Sessions in the background are told nothing new and cannot
+    // change the Mac's clipboard: with many servers open, each would otherwise see everything
+    // copied on the Mac and be able to replace it at any moment.
+
     private func startClipboardSharing() {
         guard clipboardTimer == nil else { return }
-        clipboardChangeCount = NSPasteboard.general.changeCount
-        clipboardTimer = Timer.scheduledTimer(withTimeInterval: 0.6, repeats: true) { _ in
-            Task { @MainActor in AppState.shared.checkLocalClipboard() }
+        clipboardTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in
+            Task { @MainActor in AppState.shared.syncClipboard() }
         }
     }
 
-    private func checkLocalClipboard() {
-        let count = NSPasteboard.general.changeCount
-        guard count != clipboardChangeCount else { return }
-        clipboardChangeCount = count
-        let (text, files) = localClipboard()
-        for (id, session) in embedded where sessions[id]?.state == .connected {
-            session.remote.setLocalClipboard(text: text, files: files)
-        }
+    private var frontSession: UUID? {
+        guard NSApp.isActive, let id = selection, embedded[id] != nil, sessions[id]?.state == .connected else { return nil }
+        return id
     }
 
-    private func offerClipboard(to id: UUID) {
+    /// Brings the session in front and the Mac's clipboard into step.
+    private func syncClipboard() {
+        guard let id = frontSession, let remote = embedded[id]?.remote else { return }
+        let change = NSPasteboard.general.changeCount
+        if let waiting = waitingRemoteClip.removeValue(forKey: id), waiting.change == change {
+            // It copied something while in the background and nothing has been copied since.
+            apply(waiting.clip, from: id)
+            return
+        }
+        guard clipboardSeen[id] != change else { return }
+        clipboardSeen[id] = change
+        // Files a session put there are stand-ins that only it can fill; never offer them on.
+        guard change != remoteFilesChangeCount else { return }
         let (text, files) = localClipboard()
-        embedded[id]?.remote.setLocalClipboard(text: text, files: files)
+        remote.setLocalClipboard(text: text, files: files)
     }
 
     /// What the Mac's clipboard holds that a session may be offered.
     private func localClipboard() -> (text: String?, files: [URL]) {
         let pasteboard = NSPasteboard.general
-        // Files a session put there are stand-ins that only it can fill; never offer them on.
-        guard pasteboard.changeCount != remoteFilesChangeCount else { return (nil, []) }
+        // Password managers mark what they copy so that clipboard tools leave it alone.
+        let marks: Set<String> = ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType"]
+        guard pasteboard.types?.contains(where: { marks.contains($0.rawValue) }) != true else { return (nil, []) }
         var files: [URL] = []
         if UserDefaults.standard.bool(forKey: "fileClipboard") {
             files = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
@@ -645,146 +746,27 @@ final class AppState: ObservableObject {
         return (pasteboard.string(forType: .string), files)
     }
 
-    private func remoteClipboardChanged(_ text: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-        // This change came from a session, so do not announce it back.
-        clipboardChangeCount = NSPasteboard.general.changeCount
-    }
-
-    /// A session's clipboard holds files: put them on the Mac's pasteboard. Each is fetched from
-    /// the remote machine only when it is pasted here.
-    private func remoteFilesOffered(by id: UUID) {
-        guard let remote = embedded[id]?.remote, remote.takeRemoteFiles() else { return }
-        clipboardChangeCount = NSPasteboard.general.changeCount
-        remoteFilesChangeCount = clipboardChangeCount
-    }
-
-    // MARK: - Sessions in a separate window
-
-    private func launchInSeparateWindow(_ server: RDGNode, logon: ResolvedLogon?, password: String?) {
-        guard let executable = freeRDPURL, sessions[server.id]?.isLive != true else { return }
-
-        let defaults = UserDefaults.standard
-        let width = defaults.integer(forKey: "defaultWidth")
-        let height = defaults.integer(forKey: "defaultHeight")
-        let options = LaunchOptions(defaultWidth: width > 0 ? width : 1600, defaultHeight: height > 0 ? height : 900)
-        var arguments = FreeRDPCommand.arguments(for: server, logon: logon, password: password, options: options)
-        arguments.append("/timeout:\(Self.connectTimeout)")
-
-        let id = server.id
-        func failToStart(_ reason: String) {
-            sessions[id] = SessionInfo(title: server.title, accountKey: logon?.accountKey, state: .failed("FreeRDP could not be started: \(reason)"), pid: 0)
-            trace(id)
-            if let key = logon?.accountKey {
-                gate.endedWithoutSigningIn(id, account: key).forEach(launch)
-            }
-        }
-
-        // FreeRDP's output goes to a pseudo-terminal rather than a pipe. Into a pipe it buffers
-        // its log, and the line that says a session is established would only arrive at exit.
-        var terminal: Int32 = -1
-        var terminalForChild: Int32 = -1
-        guard openpty(&terminal, &terminalForChild, nil, nil, nil) == 0 else {
-            failToStart(String(cString: strerror(errno)))
-            return
-        }
-        let childOutput = FileHandle(fileDescriptor: terminalForChild, closeOnDealloc: false)
-
-        let process = Process()
-        process.executableURL = executable
-        // The real arguments, including the password, go through standard input so they never appear in the process list.
-        process.arguments = ["/args-from:stdin"]
-        let input = Pipe()
-        process.standardInput = input
-        process.standardOutput = childOutput
-        process.standardError = childOutput
-
-        do {
-            try process.run()
-            close(terminalForChild)
-            try input.fileHandleForWriting.write(contentsOf: FreeRDPCommand.stdinPayload(arguments))
-            try input.fileHandleForWriting.close()
-        } catch {
-            if process.isRunning {
-                process.terminate()
-            } else {
-                close(terminalForChild)
-            }
-            close(terminal)
-            failToStart(error.localizedDescription)
-            return
-        }
-
-        let pid = process.processIdentifier
-        processes[id] = process
-        var info = SessionInfo(title: server.title, accountKey: logon?.accountKey, state: .connecting, pid: pid)
-        info.log = ["sdl-freerdp " + FreeRDPCommand.redacted(arguments).joined(separator: " ")]
-        sessions[id] = info
-        trace(id)
-
-        // Read until FreeRDP exits, then report the exit. Doing both on one thread guarantees every
-        // line (including a refusal logged at the very end) is handled before the session is closed out.
-        Thread.detachNewThread {
-            var buffer = [UInt8](repeating: 0, count: 8192)
-            while true {
-                let count = read(terminal, &buffer, buffer.count)
-                if count > 0 {
-                    let text = String(decoding: buffer[0..<count], as: UTF8.self)
-                    DispatchQueue.main.async { AppState.shared.received(text, from: id, pid: pid) }
-                } else if count < 0, errno == EINTR {
-                    continue
-                } else {
-                    break
-                }
-            }
-            close(terminal)
-            process.waitUntilExit()
-            let status = process.terminationStatus
-            DispatchQueue.main.async {
-                AppState.shared.received("\n", from: id, pid: pid)
-                AppState.shared.finished(id, pid: pid, exitCode: status)
-            }
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.establishedFallback) {
-            AppState.shared.markEstablished(id, pid: pid, seenInLog: false)
+    /// A session's clipboard changed: text arrives with the notice, files are fetched when pasted.
+    private func received(_ clip: RemoteClip, from id: UUID) {
+        if id == frontSession {
+            apply(clip, from: id)
+        } else {
+            waitingRemoteClip[id] = (clip, NSPasteboard.general.changeCount)
         }
     }
 
-    private func received(_ text: String, from id: UUID, pid: Int32) {
-        guard var info = sessions[id], info.pid == pid else { return }
-        var lines = (info.partialLine + text).components(separatedBy: "\n")
-        info.partialLine = lines.removeLast()
-        var refused = false
-        var established = false
-        for line in lines.map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) }) where !line.isEmpty {
-            info.log.append(line)
-            if let message = FreeRDPOutcome.authFailure(in: line) {
-                if info.authFailure == nil { refused = true }
-                info.authFailure = message
-                info.lastLineWasError = true
-            } else if let message = FreeRDPOutcome.errorMessage(in: line) {
-                info.lastError = message
-                info.lastLineWasError = true
-            } else if info.lastLineWasError, FreeRDPOutcome.isPlainMessage(line) {
-                // FreeRDP's own plain-language summary of the error above it.
-                info.lastError = line
-                info.lastLineWasError = false
-            } else {
-                info.lastLineWasError = false
-                if FreeRDPOutcome.sessionEstablished(in: line) { established = true }
-                if FreeRDPOutcome.certificateChanged(in: line) { info.certificateQuestion = true }
-            }
+    private func apply(_ clip: RemoteClip, from id: UUID) {
+        let pasteboard = NSPasteboard.general
+        switch clip {
+        case .text(let text):
+            pasteboard.clearContents()
+            pasteboard.setString(text, forType: .string)
+        case .files:
+            guard embedded[id]?.remote.takeRemoteFiles() == true else { return }
+            remoteFilesChangeCount = pasteboard.changeCount
         }
-        if info.log.count > 400 { info.log.removeFirst(info.log.count - 400) }
-        sessions[id] = info
-
-        if refused, let key = info.accountKey {
-            // Drop everything queued behind this account: each further try counts towards a lockout.
-            gate.refuse(account: key)
-        } else if established {
-            markEstablished(id, pid: pid, seenInLog: true)
-        }
+        // This change came from the session, so it is not offered back to it.
+        clipboardSeen[id] = pasteboard.changeCount
     }
 
     private func markEstablished(_ id: UUID, pid: Int32, seenInLog: Bool) {
@@ -802,7 +784,6 @@ final class AppState: ObservableObject {
 
     private func finished(_ id: UUID, pid: Int32, exitCode: Int32) {
         guard var info = sessions[id], info.pid == pid else { return }
-        processes[id] = nil
         let wasConnecting = info.state == .connecting
         if let refusal = info.authFailure {
             info.state = .failed(refusal)
@@ -823,8 +804,6 @@ final class AppState: ObservableObject {
         }
     }
 
-    // MARK: - Sessions
-
     func disconnect(_ node: RDGNode) {
         let servers = node.servers
         // First make sure nothing in this group starts later, then close what is open.
@@ -835,7 +814,7 @@ final class AppState: ObservableObject {
 
     func disconnectAll() {
         gate.cancelAllWaiting()
-        (Array(processes.keys) + Array(embedded.keys)).forEach(terminate)
+        Array(embedded.keys).forEach(terminate)
         objectWillChange.send()
     }
 
@@ -843,9 +822,6 @@ final class AppState: ObservableObject {
         if let session = embedded[id] {
             sessions[id]?.disconnectRequested = true
             session.remote.stop()
-        } else if let process = processes[id] {
-            sessions[id]?.disconnectRequested = true
-            process.terminate()
         }
     }
 
@@ -858,12 +834,8 @@ final class AppState: ObservableObject {
     }
 
     func bringToFront(_ server: RDGNode) {
-        guard let info = sessions[server.id], info.isLive else { return }
-        if info.isEmbedded {
-            selection = server.id
-        } else {
-            NSRunningApplication(processIdentifier: info.pid)?.activate()
-        }
+        guard sessions[server.id]?.isLive == true else { return }
+        selection = server.id
     }
 
     func clearEndedSession(_ server: RDGNode) {

@@ -25,7 +25,6 @@ tag="v$version"
 
 [[ -f "$signing_keychain" ]] || { echo "No signing identity: run scripts/setup-signing.sh first." >&2; exit 1; }
 [[ -f "$update_private_key" ]] || { echo "No update-signing key at $update_private_key (see RELEASING.md)." >&2; exit 1; }
-[[ -f vendor/prefix/lib/libfreerdp3.a ]] || ./scripts/build-deps.sh
 
 if [[ "$publish" == "--publish" ]]; then
     [[ -z "$(git status --porcelain)" ]] || { echo "There are uncommitted changes; commit them first." >&2; exit 1; }

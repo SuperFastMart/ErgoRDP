@@ -1,5 +1,5 @@
 #!/bin/zsh
-# Builds FreeRDP and OpenSSL from source as static libraries into ./vendor/prefix, so the app
+# Builds FreeRDP and OpenSSL from source as static libraries (reached through ./vendor/prefix), so the app
 # carries its own remote desktop engine and runs on a Mac with nothing else installed.
 #
 # Needs the Xcode command-line tools and cmake (`brew install cmake`). Takes a few minutes the
@@ -17,10 +17,20 @@ freerdp_version="3.34.2"
 freerdp_sha256="257b0a89562166adc3e752a2425a4e26dead741f2eaed8afefb741c8f631d187"
 macos_minimum="14.0"
 
+# Bump when the way these are built changes, so existing checkouts rebuild.
+recipe="2"
+
 root="$PWD/vendor"
 src="$root/src"
-prefix="$root/prefix"
-stamp="$prefix/.built-openssl-$openssl_version-freerdp-$freerdp_version"
+# Both libraries record the folder they were configured for inside the code they produce, and
+# OpenSSL looks there at run time for a configuration file and certificates. So they are
+# configured for a folder that cannot exist on any Mac (macOS seals /var/empty) and installed
+# under vendor/stage instead: the app then carries no trace of the machine that built it, and
+# nothing on a user's Mac can sit at a path it trusts.
+neutral="/var/empty/ergordp"
+stage="$root/stage"
+prefix="$stage$neutral"
+stamp="$prefix/.built-r$recipe-openssl-$openssl_version-freerdp-$freerdp_version"
 jobs="$(sysctl -n hw.ncpu)"
 
 if [[ -f "$stamp" ]]; then
@@ -44,18 +54,21 @@ fetch() {
     tar xzf "$src/$archive" -C "$src"
 }
 
-if [[ ! -f "$prefix/lib/libcrypto.a" || ! -f "$prefix/.openssl-$openssl_version" ]]; then
+if [[ ! -f "$prefix/lib/libcrypto.a" || ! -f "$prefix/.openssl-r$recipe-$openssl_version" ]]; then
     fetch "https://github.com/openssl/openssl/releases/download/openssl-$openssl_version/openssl-$openssl_version.tar.gz" \
         "$openssl_sha256" "openssl-$openssl_version.tar.gz" "openssl-$openssl_version"
     echo "Building OpenSSL $openssl_version (log: vendor/src/openssl-build.log)"
     (
         cd "$src/openssl-$openssl_version"
-        ./Configure darwin64-arm64-cc no-shared no-tests no-docs no-apps no-module \
-            --prefix="$prefix" --openssldir="$prefix/ssl" "-mmacosx-version-min=$macos_minimum"
+        # No loadable modules or engines and no configuration file read on its own: the app
+        # must never load code or settings named by a file or an environment variable.
+        ./Configure darwin64-arm64-cc no-shared no-tests no-docs no-apps no-module no-engine no-dso \
+            no-autoload-config \
+            --prefix="$neutral" --openssldir="$neutral/ssl" "-mmacosx-version-min=$macos_minimum"
         make -j"$jobs" build_libs
-        make install_dev
+        make install_dev DESTDIR="$stage"
     ) > "$src/openssl-build.log" 2>&1
-    touch "$prefix/.openssl-$openssl_version"
+    touch "$prefix/.openssl-r$recipe-$openssl_version"
 fi
 
 fetch "https://github.com/FreeRDP/FreeRDP/archive/refs/tags/$freerdp_version.tar.gz" \
@@ -64,9 +77,10 @@ echo "Building FreeRDP $freerdp_version (log: vendor/src/freerdp-build.log)"
 (
     # Nothing from Homebrew may leak in: every library found there would become something the
     # app needs at run time.
+    rm -rf "$src/freerdp-build"
     cmake -S "$src/FreeRDP-$freerdp_version" -B "$src/freerdp-build" -G "Unix Makefiles" \
         -DCMAKE_BUILD_TYPE=Release \
-        -DCMAKE_INSTALL_PREFIX="$prefix" \
+        -DCMAKE_INSTALL_PREFIX="$neutral" \
         -DCMAKE_OSX_ARCHITECTURES=arm64 \
         -DCMAKE_OSX_DEPLOYMENT_TARGET="$macos_minimum" \
         -DCMAKE_IGNORE_PREFIX_PATH="/opt/homebrew;/usr/local" \
@@ -84,8 +98,12 @@ echo "Building FreeRDP $freerdp_version (log: vendor/src/freerdp-build.log)"
         -DWITH_INTERNAL_MD4=ON -DWITH_INTERNAL_MD5=ON -DWITH_INTERNAL_RC4=ON \
         -DCHANNEL_URBDRC=OFF
     cmake --build "$src/freerdp-build" -j"$jobs"
-    cmake --install "$src/freerdp-build"
+    DESTDIR="$stage" cmake --install "$src/freerdp-build"
 ) > "$src/freerdp-build.log" 2>&1
+
+# Package.swift looks in vendor/prefix.
+rm -rf "$root/prefix"
+ln -s "stage$neutral" "$root/prefix"
 
 touch "$stamp"
 echo "Built FreeRDP $freerdp_version and OpenSSL $openssl_version into vendor/prefix"

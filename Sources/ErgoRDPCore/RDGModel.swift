@@ -126,6 +126,16 @@ public final class RDGNode: Identifiable {
     }
 
     /// The file node this node belongs to.
+    /// For a server: its name with the address it really connects to, and any gateway, so a
+    /// friendly display name cannot hide where a sign-in is going.
+    public var titleAndAddress: String {
+        var text = title == name ? "“\(name)”" : "“\(title)” (\(name))"
+        if let gateway = effective(\.gateway)?.value, gateway.enabled, !gateway.hostName.isEmpty {
+            text += " through gateway \(gateway.hostName)"
+        }
+        return text
+    }
+
     public var root: RDGNode {
         var node = self
         while let parent = node.parent { node = parent }

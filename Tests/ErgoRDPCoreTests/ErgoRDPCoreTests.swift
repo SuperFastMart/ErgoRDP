@@ -152,6 +152,29 @@ private func server(_ file: RDGNode, _ address: String) throws -> RDGNode {
         }
     }
 
+    @Test func refusesFilesThatAreDangerousToRead() {
+        func problem(_ text: String, encoding: String.Encoding = .utf8) -> RDGParseError? {
+            do { _ = try RDGParser.parse(data: text.data(using: encoding)!); return nil } catch { return error as? RDGParseError }
+        }
+        func isUnsafe(_ error: RDGParseError?) -> Bool {
+            if case .unsafe = error { return true }
+            return false
+        }
+        let body = "<RDCMan programVersion=\"3.1\" schemaVersion=\"3\"><file><properties><name>&a;</name></properties></file></RDCMan>"
+        // Text that expands as it is read ("billion laughs").
+        #expect(isUnsafe(problem("<?xml version=\"1.0\"?><!DOCTYPE x [<!ENTITY a \"aaaa\">]>" + body)))
+        // The same, hidden from a plain search by the text encoding.
+        #expect(isUnsafe(problem("<?xml version=\"1.0\" encoding=\"utf-16\"?><!DOCTYPE x [<!ENTITY a \"aaaa\">]>" + body, encoding: .utf16)))
+        #expect(isUnsafe(problem("<?xml version=\"1.0\" encoding=\"UTF-7\"?>+ADwAIQ-DOCTYPE x+AD4-" + body)))
+        // Nesting deep enough to exhaust the stack.
+        let deep = String(repeating: "<group>", count: 5_000) + String(repeating: "</group>", count: 5_000)
+        #expect(isUnsafe(problem("<RDCMan><file>" + deep + "</file></RDCMan>")))
+        // An ordinary file in the encodings RDCMan and editors produce still opens.
+        let plain = "<?xml version=\"1.0\" encoding=\"utf-8\"?><RDCMan programVersion=\"3.1\" schemaVersion=\"3\"><file><properties><name>Café</name></properties></file></RDCMan>"
+        #expect(problem(plain) == nil)
+        #expect(problem(plain.replacingOccurrences(of: "utf-8", with: "utf-16"), encoding: .utf16) == nil)
+    }
+
     @Test func parsesSizes() {
         #expect(RDGParser.parseSize("1024 x 768")?.width == 1024)
         #expect(RDGParser.parseSize("1024 x 768")?.height == 768)
@@ -215,7 +238,7 @@ private func server(_ file: RDGNode, _ address: String) throws -> RDGNode {
         let node = try server(file, "192.0.2.10")
         let args = FreeRDPCommand.arguments(for: node, logon: node.resolveLogon().logon, password: "s3cret")
         #expect(args == [
-            "/v:192.0.2.10", "/u:admin", "/d:corp", "/p:s3cret", "/t:HV01",
+            "/sec:nla", "/v:192.0.2.10", "/u:admin", "/d:corp", "/p:s3cret", "/t:HV01",
             "/cert:tofu", "-sdl-connection-dialog", "/size:1600x900", "+dynamic-resolution", "+clipboard",
         ])
     }
@@ -283,8 +306,48 @@ private func server(_ file: RDGNode, _ address: String) throws -> RDGNode {
             #expect(isOption)
         }
         #expect(!lines.contains { $0.hasPrefix("/drive") || $0.hasPrefix("/shell") || $0 == "/admin" || $0 == "/f" })
-        #expect(lines.contains("/v:host.example/drive:home,/Users"))
+        #expect(lines.contains("/v:host.exampledrive:homeUsers"))
         #expect(lines.contains("/d:domain"))
+    }
+
+    @Test func onlyNetworkLevelAuthenticationIsEverAllowed() throws {
+        // Older RDP security hands the password to whatever answers, so it must never be offered.
+        let file = try sample()
+        for address in ["192.0.2.10", "192.0.2.11", "198.51.100.5", "loose.example.com"] {
+            let node = try server(file, address)
+            let args = FreeRDPCommand.arguments(for: node, logon: node.resolveLogon().logon, password: "x")
+            #expect(args.first == "/sec:nla")
+            #expect(args.filter { $0.hasPrefix("/sec") } == ["/sec:nla"])
+        }
+    }
+
+    @Test func hostsThatMeanSomethingElseToFreeRDPAreRefused() {
+        for good in ["server01", "server01.corp.example", "192.0.2.10", "fe80::1", "[fe80::1]", "fe80::1%en0", "host_1", "host:3390", "bücher.example", "host.rdp"] {
+            #expect(FreeRDPCommand.isValidHost(good), "\(good)")
+        }
+        for bad in ["", "   ", "|", "/tmp/socket", "host,extra", "host name", "-option", "+option", "host/path", "a\\b", "$(id)", "host;x", "host\"x"] {
+            #expect(!FreeRDPCommand.isValidHost(bad), "\(bad)")
+        }
+        // Even if one got this far, nothing but a name reaches FreeRDP, and never first.
+        let pipe = FreeRDPCommand.arguments(for: RDGNode(kind: .server, name: "|"), logon: nil, password: nil)
+        #expect(pipe.contains("/v:"))
+        let socket = FreeRDPCommand.arguments(for: RDGNode(kind: .server, name: "/tmp/socket"), logon: nil, password: nil)
+        #expect(socket.contains("/v:tmpsocket"))
+        let file = FreeRDPCommand.arguments(for: RDGNode(kind: .server, name: "server.rdp"), logon: nil, password: nil)
+        #expect(file.first == "/sec:nla")
+    }
+
+    @Test func passwordsKeepTheirSpaces() {
+        let node = RDGNode(kind: .server, name: "host")
+        let args = FreeRDPCommand.arguments(for: node, logon: ResolvedLogon(userName: "u", domain: ""), password: " two words ")
+        #expect(args.contains("/p: two words "))
+    }
+
+    @Test func newCertificatesAreRememberedUnlessAskingIsOn() {
+        let node = RDGNode(kind: .server, name: "host")
+        #expect(FreeRDPCommand.arguments(for: node, logon: nil, password: nil).contains("/cert:tofu"))
+        let asking = FreeRDPCommand.arguments(for: node, logon: nil, password: nil, options: LaunchOptions(askAboutNewCertificates: true))
+        #expect(!asking.contains { $0.hasPrefix("/cert") })
     }
 
     @Test func gatewayHostWithCommaIsDropped() {

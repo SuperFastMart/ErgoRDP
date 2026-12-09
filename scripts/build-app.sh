@@ -11,13 +11,12 @@ source scripts/config.sh
 version="${1:-0.0.0}"
 app="build/$app_name.app"
 
-# Bundle FreeRDP into the app unless Homebrew's is being used instead.
-if [[ ! -f vendor/prefix/lib/libfreerdp3.a ]]; then
-    if [[ -n "${ERGORDP_USE_HOMEBREW_FREERDP:-}" && -d /opt/homebrew/opt/freerdp ]]; then
-        echo "Using Homebrew's FreeRDP: this build only runs where it is installed."
-    else
-        ./scripts/build-deps.sh
-    fi
+# Bundle FreeRDP into the app unless Homebrew's is being used instead. build-deps.sh returns
+# at once when what it builds is already there and current.
+if [[ -n "${ERGORDP_USE_HOMEBREW_FREERDP:-}" && ! -e vendor/prefix && -d /opt/homebrew/opt/freerdp ]]; then
+    echo "Using Homebrew's FreeRDP: this build only runs where it is installed."
+else
+    ./scripts/build-deps.sh
 fi
 
 swift build -c release --product ErgoRDP
@@ -25,6 +24,8 @@ swift build -c release --product ErgoRDP
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Frameworks"
 cp ".build/release/ErgoRDP" "$app/Contents/MacOS/$app_name"
+# Drop the debugging entries, which name every source file by its full path on this machine.
+strip -S "$app/Contents/MacOS/$app_name" 2>/dev/null
 cp Resources/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
 cp LICENSE THIRD-PARTY-NOTICES.md "$app/Contents/Resources/"
 # The licences of what is built in travel with the app.
@@ -44,7 +45,9 @@ updater_keys=""
 if [[ "$version" != "0.0.0" ]]; then
     updater_keys="    <key>SUFeedURL</key><string>${update_feed}</string>
     <key>SUPublicEDKey</key><string>${update_public_key}</string>
-    <key>SUEnableAutomaticChecks</key><true/>"
+    <key>SUEnableAutomaticChecks</key><true/>
+    <key>SUVerifyUpdateBeforeExtraction</key><true/>
+    <key>SURequireSignedFeed</key><true/>"
 fi
 
 cat > "$app/Contents/Info.plist" <<PLIST
@@ -97,13 +100,17 @@ PLIST
 # Sign with the local identity from scripts/setup-signing.sh when there is one, so every build is
 # the same app to the macOS Keychain and saved passwords keep working without a prompt.
 # Everything inside the updater framework is signed first, then the app around it.
+#
+# "--options runtime" is the hardened runtime: macOS then refuses to load other code into the
+# app (DYLD_INSERT_LIBRARIES and the like) or let another process attach to it. Saved passwords
+# are released to anything running under ErgoRDP's signature, so nothing else may get inside.
 if [[ -f "$signing_keychain" && -f "$signing_dir/keychain-password" ]]; then
     security unlock-keychain -p "$(<"$signing_dir/keychain-password")" "$signing_keychain"
-    sign() { codesign --force --keychain "$signing_keychain" --sign "$signing_identity" "$@"; }
+    sign() { codesign --force --options runtime --keychain "$signing_keychain" --sign "$signing_identity" "$@"; }
 else
     echo "warning: no local signing identity (run scripts/setup-signing.sh); signing ad-hoc," >&2
     echo "         so the Keychain will ask again for saved passwords after this build." >&2
-    sign() { codesign --force --sign - "$@"; }
+    sign() { codesign --force --options runtime --sign - "$@"; }
 fi
 framework="$app/Contents/Frameworks/Sparkle.framework"
 sign "$framework/Versions/B/XPCServices/Installer.xpc"
@@ -111,6 +118,13 @@ sign --preserve-metadata=entitlements "$framework/Versions/B/XPCServices/Downloa
 sign "$framework/Versions/B/Autoupdate"
 sign "$framework/Versions/B/Updater.app"
 sign "$framework"
-sign "$app"
+sign --entitlements Resources/ErgoRDP.entitlements "$app"
 codesign --verify --deep --strict "$app"
+
+# Nothing in the app may name the machine that built it.
+if leaks="$(grep -rl --binary-files=text -e "/Users/" -e "$HOME" "$app")"; then
+    echo "error: these files in the app contain a path from this machine:" >&2
+    echo "$leaks" >&2
+    exit 1
+fi
 echo "Built $app (version $version)"

@@ -33,7 +33,7 @@ let package = Package(
     platforms: [.macOS(.v14)],
     dependencies: [
         // Checks for, downloads and installs new versions of the app.
-        .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.9.0"),
+        .package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.10.1"),
     ],
     targets: [
         // Model, .rdg parsing, credential resolution and FreeRDP argument building. No UI.

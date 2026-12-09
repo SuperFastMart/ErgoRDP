@@ -22,11 +22,20 @@ public struct LaunchOptions: Equatable {
         }
     }
 
-    public init(defaultWidth: Int = 1600, defaultHeight: Int = 900, embeddedSize: EmbeddedSize? = nil, keyboardLayout: UInt32? = nil) {
+    /// Ask before trusting a server's certificate the first time, instead of remembering it
+    /// silently. A certificate that later changes is always asked about.
+    public var askAboutNewCertificates: Bool
+    /// Off to keep the clipboard out of sessions altogether, whatever the connection file says.
+    public var shareClipboard: Bool
+
+    public init(defaultWidth: Int = 1600, defaultHeight: Int = 900, embeddedSize: EmbeddedSize? = nil,
+                keyboardLayout: UInt32? = nil, askAboutNewCertificates: Bool = false, shareClipboard: Bool = true) {
+        self.shareClipboard = shareClipboard
         self.defaultWidth = defaultWidth
         self.defaultHeight = defaultHeight
         self.embeddedSize = embeddedSize
         self.keyboardLayout = keyboardLayout
+        self.askAboutNewCertificates = askAboutNewCertificates
     }
 }
 
@@ -40,20 +49,29 @@ public enum FreeRDPCommand {
         password: String?,
         options: LaunchOptions = LaunchOptions()
     ) -> [String] {
-        var args: [String] = []
+        // Network Level Authentication only. With the older kinds of RDP security the password
+        // itself is sent to the server, so any machine answering at the address (or anyone able
+        // to tamper with the connection) could ask for one of those and be handed it. With NLA
+        // the server must first prove it already knows the account's password.
+        // This also goes first because FreeRDP reads its first argument as a file name if it
+        // looks like one.
+        var args: [String] = ["/sec:nla"]
 
         let connection = server.effective(\.connection)?.value
-        args.append("/v:" + hostArgument(clean(server.name), port: connection?.port))
+        args.append("/v:" + hostArgument(safeHost(server.name), port: connection?.port))
 
         if let logon {
             args.append("/u:" + clean(logon.userName))
             if !logon.domain.isEmpty { args.append("/d:" + clean(logon.domain)) }
-            if let password, !password.isEmpty { args.append("/p:" + clean(password)) }
+            // A password may begin or end with a space.
+            if let password, !password.isEmpty { args.append("/p:" + clean(password, trimming: false)) }
         }
 
         args.append("/t:" + clean(server.title))
-        // Trust a server's certificate the first time, refuse if it later changes.
-        args.append("/cert:tofu")
+        if !options.askAboutNewCertificates {
+            // Remember a server's certificate the first time; ask if it later changes.
+            args.append("/cert:tofu")
+        }
         if options.embeddedSize == nil {
             // FreeRDP's own app: ErgoRDP reports progress and errors itself.
             args.append("-sdl-connection-dialog")
@@ -86,13 +104,13 @@ public enum FreeRDPCommand {
             args.append("+dynamic-resolution")
         }
 
-        let clipboard = server.effective(\.localResources)?.value.redirectClipboard ?? true
+        let clipboard = options.shareClipboard && (server.effective(\.localResources)?.value.redirectClipboard ?? true)
         args.append(clipboard ? "+clipboard" : "-clipboard")
 
         if let gateway = server.effective(\.gateway)?.value, gateway.enabled {
             let host = clean(gateway.hostName)
             // The gateway option is comma separated, so a value with a comma cannot be passed safely.
-            if !host.isEmpty, !host.contains(",") {
+            if isValidHost(host) {
                 var parts = ["g:" + host]
                 if let gatewayLogon = server.resolveGatewayLogon() {
                     let user = clean(gatewayLogon.userName)
@@ -119,13 +137,37 @@ public enum FreeRDPCommand {
 
     /// FreeRDP reads one argument per line, so a line break inside a value from an .rdg file
     /// would smuggle in an extra argument. Control characters are never valid in these values.
-    static func clean(_ value: String) -> String {
+    static func clean(_ value: String, trimming: Bool = true) -> String {
         let scalars = value.unicodeScalars.filter { scalar in
             !(scalar.properties.generalCategory == .control
                 || scalar.properties.generalCategory == .lineSeparator
                 || scalar.properties.generalCategory == .paragraphSeparator)
         }
-        return String(String.UnicodeScalarView(scalars)).trimmingCharacters(in: .whitespaces)
+        let cleaned = String(String.UnicodeScalarView(scalars))
+        return trimming ? cleaned.trimmingCharacters(in: .whitespaces) : cleaned
+    }
+
+    /// Whether this is a host name or address and nothing else. FreeRDP gives some other
+    /// spellings a meaning of their own: a name starting with "/" is a local socket and "|"
+    /// means an already open connection, neither of which a connection file should reach.
+    public static func isValidHost(_ host: String) -> Bool {
+        let host = host.trimmingCharacters(in: .whitespaces)
+        guard !host.isEmpty, host.count <= 255, host.unicodeScalars.allSatisfy(isHostScalar) else { return false }
+        // Must start like a name or an address, not like an option.
+        guard let first = host.unicodeScalars.first else { return false }
+        return first == "[" || first == ":" || first.properties.isAlphabetic || first.properties.numericType != nil
+    }
+
+    private static func isHostScalar(_ scalar: Unicode.Scalar) -> Bool {
+        if scalar.properties.isAlphabetic || scalar.properties.numericType != nil { return true }
+        return ".-_:[]%".unicodeScalars.contains(scalar)
+    }
+
+    /// The host with anything that is not part of a name or address removed. Callers refuse an
+    /// invalid host before this point; this makes sure one can never reach FreeRDP regardless.
+    static func safeHost(_ host: String) -> String {
+        let scalars = host.unicodeScalars.filter(isHostScalar)
+        return String(String.UnicodeScalarView(scalars))
     }
 
     static func hostArgument(_ host: String, port: Int?) -> String {

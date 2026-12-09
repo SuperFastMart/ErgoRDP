@@ -37,6 +37,12 @@
 
 #define CREDENTIAL_CAPACITY 512
 
+// Clears memory that held a secret, in a way the compiler may not optimise away.
+static void wipe(void* memory, size_t size) {
+    volatile unsigned char* bytes = memory;
+    while (size--) *bytes++ = 0;
+}
+
 struct ErgoRDPSession {
     ErgoRDPCallbacks callbacks;
     rdpContext* context;
@@ -64,6 +70,7 @@ struct ErgoRDPSession {
     int awaitedCount;
     BYTE* remoteFileList;         // the server's file list as it sent it
     size_t remoteFileListSize;
+    BYTE* heldFileList;           // main thread only: the list FreeRDP's helper is reading
     bool filesClosing;
 
     // File copy and paste. All NULL/0 unless the session was started with it switched on.
@@ -504,11 +511,16 @@ static const void* remote_file_list(void* userdata, const char* mimeType, size_t
     if (patience > 3000) patience = 3000;
     (void)WaitForMultipleObjects(2, events, FALSE, patience);
 
+    // Take the list out of the channel thread's reach: a late or repeated answer from the
+    // server replaces `remoteFileList`, and must not free what the helper is still reading.
     pthread_mutex_lock(&session->lock);
-    const void* data = session->remoteFileList;   // stays valid until the next call or the end
+    free(session->heldFileList);
+    session->heldFileList = session->remoteFileList;
     *size = session->remoteFileListSize;
+    session->remoteFileList = NULL;
+    session->remoteFileListSize = 0;
     pthread_mutex_unlock(&session->lock);
-    return data;
+    return session->heldFileList;   // stays valid until the next call or the end
 }
 
 // MARK: - Channels
@@ -520,6 +532,14 @@ static UINT display_caps(DispClientContext* display, UINT32 maxMonitors, UINT32 
     session->displayReady = true;
     pthread_mutex_unlock(&session->lock);
     return CHANNEL_RC_OK;
+}
+
+// Lets go anyone on the main thread waiting for an answer from the server, and stops new waits.
+static void clipboard_closing(ErgoRDPSession* session) {
+    pthread_mutex_lock(&session->lock);
+    session->filesClosing = true;
+    pthread_mutex_unlock(&session->lock);
+    if (session->fileListArrived) (void)SetEvent(session->fileListArrived);
 }
 
 static void channel_connected(void* context, const ChannelConnectedEventArgs* event) {
@@ -561,20 +581,19 @@ static void channel_disconnected(void* context, const ChannelDisconnectedEventAr
         pthread_mutex_unlock(&session->lock);
     } else if (strcmp(event->name, CLIPRDR_SVC_CHANNEL_NAME) == 0) {
         CliprdrClientContext* clipboard = event->pInterface;
+        clipboard_closing(session);
+        // The main thread makes its clipboard calls holding `fileLock`, so once this has it
+        // none is in progress and, with `clipboard` cleared, none can start.
+        pthread_mutex_lock(&session->fileLock);
         pthread_mutex_lock(&session->lock);
         session->clipboard = NULL;
-        session->filesClosing = true;
         pthread_mutex_unlock(&session->lock);
         if (session->fileAttached) {
-            // Let go anyone waiting for a file list, then wait for the main thread to be out
-            // of the helper before detaching it.
-            (void)SetEvent(session->fileListArrived);
-            pthread_mutex_lock(&session->fileLock);
             (void)cliprdr_file_context_uninit(session->file, clipboard);
             session->fileAttached = false;
-            pthread_mutex_unlock(&session->fileLock);
             clipboard->custom = NULL;
         }
+        pthread_mutex_unlock(&session->fileLock);
         clipboard_owner_set(clipboard, NULL);
     } else {
         freerdp_client_OnChannelDisconnectedEventHandler(context, event);
@@ -673,7 +692,7 @@ static BOOL authenticate(freerdp* instance, char** username, char** password, ch
         *domain = strdup(dom);
         *password = strdup(pass);
     }
-    memset(pass, 0, sizeof(pass));
+    wipe(pass, sizeof(pass));
     return answered ? TRUE : FALSE;
 }
 
@@ -718,13 +737,17 @@ static void* session_main(void* argument) {
         }
         error = freerdp_get_last_error(context);
 
-        // From here on the main thread must not send anything.
+        // From here on the main thread must not send anything. Input and resize calls are made
+        // holding `lock`; clipboard calls holding `fileLock`, so wait for one in progress.
+        clipboard_closing(session);
+        pthread_mutex_lock(&session->fileLock);
         pthread_mutex_lock(&session->lock);
         session->active = false;
         session->display = NULL;
         session->displayReady = false;
         session->clipboard = NULL;
         pthread_mutex_unlock(&session->lock);
+        pthread_mutex_unlock(&session->fileLock);
         freerdp_disconnect(instance);
     } else {
         error = freerdp_get_last_error(context);
@@ -745,6 +768,7 @@ static void free_session(ErgoRDPSession* session) {
     if (session->fileListArrived) (void)CloseHandle(session->fileListArrived);
     free(session->localFiles);
     free(session->remoteFileList);
+    free(session->heldFileList);
     pthread_mutex_destroy(&session->fileLock);
     pthread_mutex_destroy(&session->clipLock);
     if (session->context) freerdp_client_context_free(session->context);
@@ -752,7 +776,7 @@ static void free_session(ErgoRDPSession* session) {
     for (int i = 0; i < session->argc; i++) {
         if (session->argv[i]) {
             // Arguments can include a password.
-            memset(session->argv[i], 0, strlen(session->argv[i]));
+            wipe(session->argv[i], strlen(session->argv[i]));
             free(session->argv[i]);
         }
     }
@@ -800,7 +824,12 @@ ErgoRDPSession* ergordp_session_start(const char* const* arguments, int count, c
     if (!session->context) { free_session(session); return NULL; }
     ((BridgeContext*)session->context)->session = session;
 
-    if (freerdp_client_settings_parse_command_line(session->context->settings, session->argc, session->argv, FALSE) != 0) {
+    int parsed = freerdp_client_settings_parse_command_line(session->context->settings, session->argc, session->argv, FALSE);
+    // FreeRDP has its own copy of the password now; do not keep a second one for the session's life.
+    for (int i = 0; i < session->argc; i++) {
+        if (session->argv[i] && strncmp(session->argv[i], "/p:", 3) == 0) wipe(session->argv[i] + 3, strlen(session->argv[i] + 3));
+    }
+    if (parsed != 0) {
         free_session(session);
         return NULL;
     }
