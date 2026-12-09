@@ -65,6 +65,16 @@ was built on. If that fires after a change to how things are built, find what
 recorded the path rather than removing the check: releases must not carry the
 publisher's account name.
 
+The app is universal: one half for Apple Silicon, one for Intel. On an Apple
+Silicon Mac the Intel half can be tried through Rosetta:
+
+```sh
+arch -x86_64 build/ErgoRDP.app/Contents/MacOS/ErgoRDP
+```
+
+That is not the same as an Intel Mac, so say in the release notes when a
+change has only been tested this way.
+
 ## What a release is not (yet)
 
 Releases are signed with a self-made certificate, not an Apple Developer ID,

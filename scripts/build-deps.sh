@@ -16,9 +16,11 @@ openssl_sha256="809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
 freerdp_version="3.34.2"
 freerdp_sha256="257b0a89562166adc3e752a2425a4e26dead741f2eaed8afefb741c8f631d187"
 macos_minimum="14.0"
+# Both kinds of Mac, in one set of libraries.
+archs=(arm64 x86_64)
 
 # Bump when the way these are built changes, so existing checkouts rebuild.
-recipe="2"
+recipe="3"
 
 root="$PWD/vendor"
 src="$root/src"
@@ -55,19 +57,38 @@ fetch() {
 }
 
 if [[ ! -f "$prefix/lib/libcrypto.a" || ! -f "$prefix/.openssl-r$recipe-$openssl_version" ]]; then
+    # Start clean: libraries from an earlier recipe must not be mixed in.
+    rm -rf "$stage"
     fetch "https://github.com/openssl/openssl/releases/download/openssl-$openssl_version/openssl-$openssl_version.tar.gz" \
         "$openssl_sha256" "openssl-$openssl_version.tar.gz" "openssl-$openssl_version"
     echo "Building OpenSSL $openssl_version (log: vendor/src/openssl-build.log)"
     (
-        cd "$src/openssl-$openssl_version"
-        # No loadable modules or engines and no configuration file read on its own: the app
-        # must never load code or settings named by a file or an environment variable.
-        ./Configure darwin64-arm64-cc no-shared no-tests no-docs no-apps no-module no-engine no-dso \
-            no-autoload-config \
-            --prefix="$neutral" --openssldir="$neutral/ssl" "-mmacosx-version-min=$macos_minimum"
-        make -j"$jobs" build_libs
-        make install_dev DESTDIR="$stage"
-    ) > "$src/openssl-build.log" 2>&1
+        # OpenSSL builds for one kind of processor at a time, so: once each, then merged.
+        for arch in $archs; do
+            rm -rf "$src/openssl-build-$arch" "$src/openssl-stage-$arch"
+            mkdir -p "$src/openssl-build-$arch"
+            cd "$src/openssl-build-$arch"
+            # No loadable modules or engines and no configuration file read on its own: the app
+            # must never load code or settings named by a file or an environment variable.
+            "$src/openssl-$openssl_version/Configure" "darwin64-$arch-cc" \
+                no-shared no-tests no-docs no-apps no-module no-engine no-dso no-autoload-config \
+                --prefix="$neutral" --openssldir="$neutral/ssl" "-mmacosx-version-min=$macos_minimum"
+            make -j"$jobs" build_libs
+            make install_dev DESTDIR="$src/openssl-stage-$arch"
+        done
+        first="$src/openssl-stage-${archs[1]}$neutral"
+        mkdir -p "$prefix/lib"
+        cp -R "$first/include" "$prefix/include"
+        for arch in $archs; do
+            # One set of headers serves both, which only holds while they are identical.
+            diff -r "$first/include" "$src/openssl-stage-$arch$neutral/include"
+        done
+        for library in libssl.a libcrypto.a; do
+            slices=()
+            for arch in $archs; do slices+=("$src/openssl-stage-$arch$neutral/lib/$library"); done
+            lipo -create "${slices[@]}" -output "$prefix/lib/$library"
+        done
+    ) > "$src/openssl-build.log" 2>&1 || { echo "OpenSSL did not build; see vendor/src/openssl-build.log" >&2; exit 1; }
     touch "$prefix/.openssl-r$recipe-$openssl_version"
 fi
 
@@ -81,7 +102,7 @@ echo "Building FreeRDP $freerdp_version (log: vendor/src/freerdp-build.log)"
     cmake -S "$src/FreeRDP-$freerdp_version" -B "$src/freerdp-build" -G "Unix Makefiles" \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_PREFIX="$neutral" \
-        -DCMAKE_OSX_ARCHITECTURES=arm64 \
+        -DCMAKE_OSX_ARCHITECTURES="${(j:;:)archs}" \
         -DCMAKE_OSX_DEPLOYMENT_TARGET="$macos_minimum" \
         -DCMAKE_IGNORE_PREFIX_PATH="/opt/homebrew;/usr/local" \
         -DCMAKE_FIND_FRAMEWORK=LAST \
@@ -99,7 +120,7 @@ echo "Building FreeRDP $freerdp_version (log: vendor/src/freerdp-build.log)"
         -DCHANNEL_URBDRC=OFF
     cmake --build "$src/freerdp-build" -j"$jobs"
     DESTDIR="$stage" cmake --install "$src/freerdp-build"
-) > "$src/freerdp-build.log" 2>&1
+) > "$src/freerdp-build.log" 2>&1 || { echo "FreeRDP did not build; see vendor/src/freerdp-build.log" >&2; exit 1; }
 
 # Package.swift looks in vendor/prefix.
 rm -rf "$root/prefix"

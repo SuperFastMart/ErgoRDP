@@ -21,7 +21,7 @@ main() {
     destination="${ERGORDP_INSTALL_DIR:-/Applications}"
 
     [ "$(uname -s)" = "Darwin" ] || { echo "ErgoRDP is a Mac app." >&2; exit 1; }
-    [ "$(uname -m)" = "arm64" ] || { echo "ErgoRDP needs an Apple Silicon Mac; Intel Macs are not supported." >&2; exit 1; }
+    [ "$(sw_vers -productVersion | cut -d. -f1)" -ge 14 ] || { echo "ErgoRDP needs macOS 14 (Sonoma) or later." >&2; exit 1; }
     if pgrep -xq ErgoRDP; then
         echo "ErgoRDP is running. Quit it first (this closes its sessions), then run this again." >&2
         exit 1
