@@ -35,6 +35,18 @@ or later.
 
 Nothing else needs installing; the remote desktop engine is built in.
 
+### Or install from Terminal, without the warning
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/SuperFastMart/ErgoRDP/main/install.sh | sh
+```
+
+This downloads the newest version, checks that it carries the ErgoRDP project's
+signature, and puts it in Applications. macOS only shows the "could not verify"
+warning for apps downloaded with a web browser, so a copy installed this way
+opens normally. You are trusting this repository in place of Apple's check;
+[read the script](install.sh) first if you like.
+
 After that ErgoRDP keeps itself up to date. It checks for a new version once a
 day and offers to install it; **Settings ▸ General** has switches to stop the
 checks or to install updates without asking, and **ErgoRDP ▸ Check for
