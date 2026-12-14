@@ -28,6 +28,7 @@ struct ContentView: View {
                     Divider()
                     Button("New Connection File…") { state.editor = .newFile }
                     Button("Import RDCMan File…") { state.chooseFilesToImport() }
+                    Button("Import from Windows App…") { state.chooseWindowsAppFilesToImport() }
                 } label: {
                     Label("Add", systemImage: "plus")
                 }
@@ -64,9 +65,9 @@ struct ContentView: View {
             Text(alert.message)
         }
         .dropDestination(for: URL.self) { urls, _ in
-            let files = urls.filter { $0.pathExtension.lowercased() == "rdg" }
+            let files = urls.filter(AppState.canImport)
             guard !files.isEmpty else { return false }
-            state.importFiles(files)
+            state.importAny(files)
             return true
         }
     }

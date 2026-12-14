@@ -76,16 +76,7 @@ extension AppState {
     func createFile(named name: String) -> Bool {
         do {
             try FileManager.default.createDirectory(at: libraryURL, withIntermediateDirectories: true)
-            // A file name that is safe on disk and not already taken.
-            let base = name.trimmingCharacters(in: .whitespacesAndNewlines)
-                .components(separatedBy: CharacterSet(charactersIn: "/:\\")).joined(separator: "-")
-            var url = libraryURL.appendingPathComponent("\(base).rdg")
-            var counter = 2
-            while FileManager.default.fileExists(atPath: url.path) {
-                url = libraryURL.appendingPathComponent("\(base) \(counter).rdg")
-                counter += 1
-            }
-            let file = try RDGNode.newFile(name: name, at: url)
+            let file = try RDGNode.newFile(name: name, at: unusedLibraryURL(forFileNamed: name))
             add(file: file)
             selection = file.id
             return true

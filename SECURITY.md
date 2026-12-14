@@ -21,7 +21,7 @@ ErgoRDP is meant to hold up against:
 
 - a hostile or compromised server you connect to;
 - someone able to intercept or alter the network connection;
-- a connection (`.rdg`) file written to do harm;
+- a connection (`.rdg` or `.rdp`) file written to do harm;
 - a tampered update or download;
 - other software on the Mac trying to read saved passwords through ErgoRDP.
 

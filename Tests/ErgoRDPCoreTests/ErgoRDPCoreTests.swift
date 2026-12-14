@@ -646,3 +646,174 @@ private func server(_ file: RDGNode, _ address: String) throws -> RDGNode {
         #expect(reloaded.servers.first?.resolveLogon().logon?.account == "LAB\\admin")
     }
 }
+
+// A made-up file with the lines Windows App writes when it exports a PC.
+private let sampleRDP = """
+    gatewaybrokeringtype:i:0
+    use redirection server name:i:0
+    remoteapplicationmode:i:0
+    gatewayusagemethod:i:2
+    screen mode id:i:1
+    desktopwidth:i:1920
+    desktopheight:i:1080
+    redirectclipboard:i:1
+    administrative session:i:0
+    alternate shell:s:C:\\Windows\\System32\\cmd.exe
+    drivestoredirect:s:*
+    password 51:b:01000000D08C9DDF0115D1118C7A00C04FC297EB
+    username:s:CORP\\admin
+    gatewayusername:s:gw-admin
+    gatewaydomain:s:EDGE
+    connect to console:i:0
+    gatewayhostname:s:gateway.example.com
+    full address:s:app01.example.com:3390
+    """
+
+private func rdp(_ lines: String...) throws -> RDPFile {
+    try RDPFileParser.parse(data: Data(lines.joined(separator: "\r\n").utf8))
+}
+
+@Suite struct RDPFileTests {
+    @Test func readsWhatWindowsAppExports() throws {
+        let file = try RDPFileParser.parse(data: Data(sampleRDP.utf8))
+        #expect(file.address == "app01.example.com")
+        #expect(file.port == 3390)
+        #expect(file.userName == "admin")
+        #expect(file.domain == "CORP")
+        #expect(file.gateway == RDPFile.Gateway(
+            hostName: "gateway.example.com", bypassLocal: true, userName: "gw-admin", domain: "EDGE"))
+        #expect(!file.connectToConsole)
+        #expect(file.redirectClipboard)
+    }
+
+    @Test func readsTheEncodingsWindowsSaves() throws {
+        let text = "screen mode id:i:2\r\nfull address:s:192.0.2.7\r\nusername:s:someone@example.com\r\n"
+        let utf16 = Data([0xFF, 0xFE]) + text.data(using: .utf16LittleEndian)!
+        let withoutMarker = text.data(using: .utf16LittleEndian)!
+        let utf8WithMarker = Data([0xEF, 0xBB, 0xBF]) + Data(text.utf8)
+        for data in [utf16, withoutMarker, utf8WithMarker, Data(text.utf8)] {
+            let file = try RDPFileParser.parse(data: data)
+            #expect(file.address == "192.0.2.7")
+            #expect(file.port == nil)
+            #expect(file.userName == "someone@example.com")
+            #expect(file.domain == nil)
+        }
+    }
+
+    @Test func splitsAddressesAndPorts() throws {
+        #expect(try rdp("full address:s:host.example").port == nil)
+        #expect(try rdp("full address:s:host.example:3389").port == nil)
+        #expect(try rdp("full address:s:host.example", "server port:i:3391").port == 3391)
+        #expect(try rdp("full address:s:host.example:3390", "server port:i:3391").port == 3390)
+        let bracketed = try rdp("full address:s:[2001:db8::1]:3390")
+        #expect(bracketed.address == "[2001:db8::1]")
+        #expect(bracketed.port == 3390)
+        let bare = try rdp("full address:s:2001:db8::1")
+        #expect(bare.address == "2001:db8::1")
+        #expect(bare.port == nil)
+        #expect(try rdp("full address:s:host.example:99999").port == nil)
+    }
+
+    @Test func readsAccounts() throws {
+        let separate = try rdp("full address:s:a.example", "username:s:admin", "domain:s:CORP")
+        #expect(separate.userName == "admin")
+        #expect(separate.domain == "CORP")
+        let local = try rdp("full address:s:a.example", "username:s:.\\Administrator")
+        #expect(local.userName == "Administrator")
+        #expect(local.domain == ".")
+        #expect(try rdp("full address:s:a.example", "username:s:").userName == nil)
+        #expect(try rdp("full address:s:a.example").userName == nil)
+    }
+
+    @Test func gatewayIsOnlyTakenWhenItIsUsed() throws {
+        #expect(try rdp("full address:s:a.example", "gatewayhostname:s:gw.example", "gatewayusagemethod:i:1").gateway
+            == RDPFile.Gateway(hostName: "gw.example", bypassLocal: false))
+        // 0 and 4 mean a gateway is named but not used.
+        #expect(try rdp("full address:s:a.example", "gatewayhostname:s:gw.example", "gatewayusagemethod:i:0").gateway == nil)
+        #expect(try rdp("full address:s:a.example", "gatewayhostname:s:gw.example", "gatewayusagemethod:i:4").gateway == nil)
+        #expect(try rdp("full address:s:a.example", "gatewayhostname:s:", "gatewayusagemethod:i:2").gateway == nil)
+    }
+
+    @Test func readsConsoleAndClipboard() throws {
+        #expect(try rdp("full address:s:a.example", "administrative session:i:1").connectToConsole)
+        #expect(try rdp("full address:s:a.example", "connect to console:i:1").connectToConsole)
+        #expect(!(try rdp("full address:s:a.example", "redirectclipboard:i:0").redirectClipboard))
+    }
+
+    @Test func refusesFilesItShouldNotImport() {
+        #expect(throws: RDPFileError.noAddress) { try rdp("username:s:admin") }
+        #expect(throws: RDPFileError.noAddress) { try rdp("full address:s:   ") }
+        #expect(throws: RDPFileError.noAddress) { try RDPFileParser.parse(data: Data("<RDCMan/>".utf8)) }
+        #expect(throws: RDPFileError.remoteApp) { try rdp("full address:s:a.example", "remoteapplicationmode:i:1") }
+        // Spellings FreeRDP would read as something other than a host.
+        for address in ["/tmp/socket", "|4", "-option", "a.example /admin", "a.example:port", "[::1"] {
+            #expect(throws: RDPFileError.badAddress(address)) { try rdp("full address:s:\(address)") }
+        }
+        #expect(throws: RDPFileError.badGateway("gw.example,u:other")) {
+            try rdp("full address:s:a.example", "gatewayhostname:s:gw.example,u:other", "gatewayusagemethod:i:1")
+        }
+        #expect(throws: RDPFileError.tooLarge) {
+            try RDPFileParser.parse(data: Data(repeating: 0x20, count: RDPFileParser.maximumBytes + 1))
+        }
+    }
+
+    @Test func importedServerSurvivesSaveAndReload() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("ergordp-test-\(UUID().uuidString).rdg")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let file = try RDGNode.newFile(name: "Windows App", at: url)
+        try file.addServer(from: try RDPFileParser.parse(data: Data(sampleRDP.utf8)), named: "App server")
+        try file.addServer(from: try rdp("full address:s:plain.example", "redirectclipboard:i:0", "administrative session:i:1"),
+                           named: "PLAIN.example")
+        try file.addServer(from: try rdp("full address:s:odd.example"), named: "Odd\u{1}\u{8} name\n")
+        try file.save()
+
+        for tree in [file, try RDGParser.parse(contentsOf: url)] {
+            #expect(try server(tree, "odd.example").title == "Odd name")
+            let imported = try server(tree, "app01.example.com")
+            #expect(imported.title == "App server")
+            #expect(imported.connection == ConnectionSettings(port: 3390, connectToConsole: false))
+            #expect(imported.resolveLogon().logon?.account == "CORP\\admin")
+            #expect(imported.gateway?.enabled == true)
+            #expect(imported.gateway?.hostName == "gateway.example.com")
+            #expect(imported.resolveGatewayLogon()?.account == "EDGE\\gw-admin")
+            #expect(imported.localResources == nil)
+
+            let plain = try server(tree, "plain.example")
+            #expect(plain.displayName == nil)
+            #expect(plain.logon == nil)
+            #expect(plain.gateway == nil)
+            #expect(plain.connection == ConnectionSettings(port: nil, connectToConsole: true))
+            #expect(plain.localResources == LocalResourcesSettings(redirectClipboard: false))
+        }
+
+        // Nothing but the settings above reaches the connection file or the session.
+        let saved = try String(contentsOf: url, encoding: .utf8)
+        #expect(!saved.contains("cmd.exe"))
+        #expect(!saved.contains("01000000D08C9DDF"))
+        let arguments = FreeRDPCommand.arguments(
+            for: try server(file, "app01.example.com"), logon: ResolvedLogon(userName: "admin", domain: "CORP"), password: "x")
+        #expect(arguments.contains("/v:app01.example.com:3390"))
+        #expect(arguments.contains("/gateway:g:gateway.example.com,u:gw-admin,d:EDGE"))
+        #expect(arguments.contains("/sec:nla"))
+    }
+
+    @Test func readsFilesAndFoldersAndSaysWhatItSkipped() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ergordp-test-\(UUID().uuidString)")
+        let inner = folder.appendingPathComponent("More")
+        try FileManager.default.createDirectory(at: inner, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try Data("full address:s:b.example\n".utf8).write(to: folder.appendingPathComponent("Beta.rdp"))
+        try Data("full address:s:a.example\n".utf8).write(to: inner.appendingPathComponent("Alpha.RDP"))
+        try Data("remoteapplicationmode:i:1\nfull address:s:c.example\n".utf8).write(to: folder.appendingPathComponent("Calc.rdp"))
+        try Data("full address:s:d.example\n".utf8).write(to: folder.appendingPathComponent("notes.txt"))
+
+        let found = RDPImport.read([folder])
+        #expect(found.items.map(\.name) == ["Alpha", "Beta"])
+        #expect(found.items.map(\.file.address) == ["a.example", "b.example"])
+        #expect(found.skipped == ["Calc.rdp: it opens a single app, not a desktop"])
+
+        // A file chosen by hand is read whatever it is called.
+        #expect(RDPImport.read([folder.appendingPathComponent("notes.txt")]).items.map(\.file.address) == ["d.example"])
+        #expect(RDPImport.read([folder.appendingPathComponent("gone.rdp")]).skipped == ["gone.rdp: it could not be found"])
+    }
+}

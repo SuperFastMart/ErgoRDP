@@ -47,8 +47,26 @@ if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--file-list" {
     exit(1)
 }
 
+// `ergordp-inspect --rdp <file.rdp or folder…>` prints what importing those Remote Desktop
+// files (as exported by Windows App) would add, and which files would be left out.
+if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--rdp" {
+    let found = RDPImport.read(CommandLine.arguments.dropFirst(2).map { URL(fileURLWithPath: $0) })
+    for item in found.items {
+        let file = item.file
+        var line = "\(item.name): \(file.address)"
+        if let port = file.port { line += " port \(port)" }
+        if let userName = file.userName { line += ", signs in as \(ResolvedLogon(userName: userName, domain: file.domain ?? "").account)" }
+        if let gateway = file.gateway { line += ", through gateway \(gateway.hostName)" }
+        if file.connectToConsole { line += ", console session" }
+        if !file.redirectClipboard { line += ", clipboard off" }
+        print(line)
+    }
+    found.skipped.forEach { print("skipped \($0)") }
+    exit(found.items.isEmpty ? 1 : 0)
+}
+
 guard CommandLine.arguments.count == 2 else {
-    FileHandle.standardError.write(Data("usage: ergordp-inspect <file.rdg>\n       ergordp-inspect --frame <out.png> <FreeRDP options…>\n       ergordp-inspect --file-list <path…>\n".utf8))
+    FileHandle.standardError.write(Data("usage: ergordp-inspect <file.rdg>\n       ergordp-inspect --rdp <file.rdp or folder…>\n       ergordp-inspect --frame <out.png> <FreeRDP options…>\n       ergordp-inspect --file-list <path…>\n".utf8))
     exit(64)
 }
 
