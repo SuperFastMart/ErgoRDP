@@ -36,6 +36,14 @@ struct PasswordPrompt: Identifiable {
     let reason: String?
 }
 
+/// What Windows App holds, offered for importing.
+struct WindowsAppImport: Identifiable {
+    let id = UUID()
+    let library: WindowsAppLibrary
+    /// Addresses already in ErgoRDP when the PCs were read, lower-cased.
+    let known: Set<String>
+}
+
 struct AlertInfo: Identifiable {
     let id = UUID()
     let title: String
@@ -55,6 +63,8 @@ final class AppState: ObservableObject {
     @Published var alert: AlertInfo?
     /// The create or edit sheet currently showing.
     @Published var editor: EditorRequest?
+    /// The PCs found in Windows App, while the sheet that chooses among them is showing.
+    @Published var windowsAppImport: WindowsAppImport?
     /// Bumped when the tree's contents change, so views that show it redraw.
     @Published private(set) var treeRevision = 0
     /// Bumped whenever a saved password changes, so views re-check what is saved.
@@ -186,15 +196,84 @@ final class AppState: ObservableObject {
         if panel.runModal() == .OK { importFiles(panel.urls) }
     }
 
-    func chooseWindowsAppFilesToImport() {
+    /// Offers the PCs saved in Windows App on this Mac. When there are none to read, asks for
+    /// exported .rdp files instead.
+    func importFromWindowsApp() {
+        do {
+            let library = try WindowsAppLibrary.read()
+            if library.pcs.isEmpty && library.skipped.isEmpty {
+                chooseRDPFilesToImport()
+            } else {
+                windowsAppImport = WindowsAppImport(library: library, known: knownAddresses)
+            }
+        } catch WindowsAppError.notFound {
+            chooseRDPFilesToImport()
+        } catch {
+            let question = NSAlert()
+            question.messageText = "Windows App’s PCs could not be read"
+            question.informativeText = error.localizedDescription + "\n\nYou can also export PCs from Windows App as .rdp files and import those."
+            question.addButton(withTitle: "Choose RDP Files…")
+            question.addButton(withTitle: "Cancel")
+            if question.runModal() == .alertFirstButtonReturn { chooseRDPFilesToImport() }
+        }
+    }
+
+    func chooseRDPFilesToImport() {
         let panel = NSOpenPanel()
-        panel.title = "Import from Windows App"
-        panel.message = "In Windows App, select your PCs and choose Connections ▸ Export to RDP file…\nThen choose the exported files here, or the folder they are in."
+        panel.title = "Import RDP Files"
+        panel.message = "Choose .rdp files exported from Windows App or saved by Remote Desktop on Windows, or a folder of them."
         panel.prompt = "Import"
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = true
         panel.allowedContentTypes = [.rdp]
         if panel.runModal() == .OK { importRDPFiles(panel.urls) }
+    }
+
+    /// Addresses of every server already in ErgoRDP, lower-cased.
+    var knownAddresses: Set<String> {
+        Set(files.flatMap(\.servers).map { $0.name.lowercased() })
+    }
+
+    /// Groups and files a server can be added to, in tree order.
+    var serverDestinations: [RDGNode] {
+        files.flatMap(\.allNodes).filter { $0.kind != .server && $0.canAddServer }
+    }
+
+    /// Adds the chosen PCs from Windows App: to `destination`, or with their groups to a new
+    /// connection file when there is none. Returns whether it worked.
+    func importWindowsApp(_ pcs: [WindowsAppLibrary.PC], into destination: RDGNode?) -> Bool {
+        guard !pcs.isEmpty else { return false }
+        if let destination {
+            do {
+                let added = try destination.add(pcs, keepingGroups: false)
+                try destination.save()
+                added.forEach(register)
+                expanded.insert(destination.id)
+                selection = destination.id
+                treeChanged()
+                return true
+            } catch {
+                treeChanged()
+                alert = AlertInfo(title: "Import failed", message: error.localizedDescription)
+                return false
+            }
+        }
+        var created: URL?
+        do {
+            try FileManager.default.createDirectory(at: libraryURL, withIntermediateDirectories: true)
+            let url = unusedLibraryURL(forFileNamed: "Windows App")
+            let file = try RDGNode.newFile(name: "Windows App", at: url)
+            created = url
+            try file.add(pcs, keepingGroups: true)
+            try file.save()
+            add(file: file)
+            selection = file.id
+            return true
+        } catch {
+            if let created { try? FileManager.default.removeItem(at: created) }
+            alert = AlertInfo(title: "Import failed", message: error.localizedDescription)
+            return false
+        }
     }
 
     /// Whether ErgoRDP can import this: an .rdg file, an .rdp file, or a folder of .rdp files.
@@ -300,6 +379,28 @@ final class AppState: ObservableObject {
         }
         if !failures.isEmpty {
             alert = AlertInfo(title: "Import failed", message: failures.joined(separator: "\n"))
+        }
+    }
+
+    /// The connection file an export saves: the one the selection is in, or the only one.
+    var fileToExport: RDGNode? {
+        selectedNode?.root ?? (files.count == 1 ? files.first : nil)
+    }
+
+    /// Saves a copy of a connection file wherever the user chooses.
+    func exportFile(_ file: RDGNode? = nil) {
+        guard let file = file ?? fileToExport, file.kind == .file else { return }
+        let panel = NSSavePanel()
+        panel.title = "Export Connection File"
+        panel.message = "Saves “\(file.title)” as an .rdg file that ErgoRDP and RDCMan can open. Passwords are not included."
+        panel.prompt = "Export"
+        panel.allowedContentTypes = [.rdg]
+        panel.nameFieldStringValue = file.sourceURL?.lastPathComponent ?? "\(file.title).rdg"
+        guard panel.runModal() == .OK, let destination = panel.url else { return }
+        do {
+            try file.exportData().write(to: destination, options: .atomic)
+        } catch {
+            alert = AlertInfo(title: "“\(file.title)” could not be exported", message: error.localizedDescription)
         }
     }
 

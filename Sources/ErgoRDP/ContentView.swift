@@ -28,7 +28,7 @@ struct ContentView: View {
                     Divider()
                     Button("New Connection File…") { state.editor = .newFile }
                     Button("Import RDCMan File…") { state.chooseFilesToImport() }
-                    Button("Import from Windows App…") { state.chooseWindowsAppFilesToImport() }
+                    Button("Import from Windows App…") { state.importFromWindowsApp() }
                 } label: {
                     Label("Add", systemImage: "plus")
                 }
@@ -99,6 +99,9 @@ struct SidebarView: View {
         .searchable(text: $state.searchText, placement: .sidebar, prompt: "Find a server")
         .sheet(item: $state.editor) { request in
             EditorSheet(request: request)
+        }
+        .sheet(item: $state.windowsAppImport) { found in
+            WindowsAppImportSheet(library: found.library, known: found.known)
         }
         .contextMenu(forSelectionType: UUID.self) { ids in
             if let node = state.node(ids.first) {
@@ -227,6 +230,7 @@ struct NodeMenu: View {
             Button("Set Credentials…") { state.editor = .credentials(node) }
             Divider()
             if node.kind == .file {
+                Button("Export…") { state.exportFile(node) }
                 Button("Remove “\(node.title)” from ErgoRDP") { state.remove(file: node) }
             } else {
                 Button("Delete…") { state.delete(node) }

@@ -25,11 +25,11 @@ struct DetailView: View {
             ContentUnavailableView {
                 Label("Import your connections", systemImage: "square.and.arrow.down")
             } description: {
-                Text("ErgoRDP reads Remote Desktop Connection Manager (.rdg) files and PCs exported from Windows App (.rdp).\nDrop them here, choose them, or start from scratch.")
+                Text("ErgoRDP reads Remote Desktop Connection Manager (.rdg) files and the PCs saved in Windows App.\nImport them, or start from scratch.")
             } actions: {
                 Button("Import RDCMan File…") { state.chooseFilesToImport() }
                     .buttonStyle(.borderedProminent)
-                Button("Import from Windows App…") { state.chooseWindowsAppFilesToImport() }
+                Button("Import from Windows App…") { state.importFromWindowsApp() }
                 Button("Start a New File…") { state.editor = .newFile }
             }
         } else {

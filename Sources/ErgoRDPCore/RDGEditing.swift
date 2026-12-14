@@ -230,6 +230,19 @@ public extension RDGNode {
         try document.xmlData(options: .nodePrettyPrint).write(to: url, options: .atomic)
     }
 
+    /// The whole file, for saving a copy somewhere else. Passwords are never in it: ErgoRDP
+    /// keeps its own in the Keychain, and any Windows-encrypted ones the file arrived with
+    /// are left out of the copy.
+    func exportData() throws -> Data {
+        guard let document = root.document, let copy = document.copy() as? XMLDocument else {
+            throw RDGEditError.notEditable
+        }
+        for password in try copy.nodes(forXPath: "//password") {
+            (password as? XMLElement)?.setChildren(nil)
+        }
+        return copy.xmlData(options: .nodePrettyPrint)
+    }
+
     private func setText(_ value: String?, of name: String, in parent: XMLElement) {
         let existing = parent.elements(forName: name).first
         guard let value, !value.isEmpty else {

@@ -41,8 +41,9 @@
 - **Opens your existing `.rdg` files.** Import the file Remote Desktop
   Connection Manager (RDCMan) saved and carry on. Servers, groups and accounts
   you add are saved back in the same format.
-- **Brings your PCs over from Windows App.** Export them there and import
-  the `.rdp` files here.
+- **Brings your PCs over from Windows App.** Tick the ones you want; their
+  groups and accounts come with them.
+- **Exports a connection file** to share or back up, without passwords.
 - **Connect a whole group at once**, with a guard against account lockouts: a
   password that has not worked yet is tried on one server before the rest.
 - **Passwords stay in the macOS Keychain.** They are never written to the
@@ -180,19 +181,29 @@ first time you use it and then keeps it in your Keychain.
 
 ## Moving from Windows App
 
-1. In Windows App, select the PCs you want to bring over and choose
-   **Connections ▸ Export to RDP file…**. It saves one `.rdp` file for each PC.
-2. In ErgoRDP, choose **File ▸ Import from Windows App…** and pick those files,
-   or the folder they are in. Dropping them on the window works too.
+Choose **File ▸ Import from Windows App…**. ErgoRDP lists the PCs saved in
+Windows App on this Mac, with the ones you already have left unticked. Tick
+the ones you want and choose where they go: a new connection file that keeps
+Windows App's groups, or a group you already have.
 
-The PCs arrive together in a new connection file. ErgoRDP takes each PC's
-name, address and port, the account it signs in with, its gateway, and whether
-it uses the console session and the clipboard. Nothing else in an `.rdp` file
-is used.
+macOS may ask whether ErgoRDP can access data from other apps. That is this
+list being read; nothing in Windows App is changed.
 
-Windows App leaves passwords and groups out of what it exports, so ErgoRDP
-asks for each account's password the first time you use it. `.rdp` files saved
-by the Remote Desktop client on Windows import the same way.
+ErgoRDP takes each PC's name, address and port, the account it signs in with,
+its gateway, and whether it uses the console session and the clipboard.
+Passwords stay locked inside Windows App, so ErgoRDP asks for each account's
+password the first time you use it.
+
+`.rdp` files import the same way, whether exported from Windows App
+(**Connections ▸ Export to RDP file…**) or saved by the Remote Desktop client
+on Windows: choose **Choose RDP Files Instead…** in that list, or drop the
+files on the window.
+
+## Sharing or backing up your connections
+
+Select a connection file and choose **File ▸ Export Connection File…**. It
+saves an `.rdg` file holding the servers, groups and account names, and no
+passwords. Import it into ErgoRDP on another Mac, or open it in RDCMan.
 
 ## Keyboard
 
@@ -209,11 +220,11 @@ handled by [Sparkle](https://sparkle-project.org).
 
 | Folder | What it holds |
 | --- | --- |
-| `Sources/ErgoRDPCore` | The `.rdg` reader and writer, the `.rdp` importer, credential inheritance, Keychain storage, the sign-in guard |
+| `Sources/ErgoRDPCore` | The `.rdg` reader and writer, the `.rdp` and Windows App importers, credential inheritance, Keychain storage, the sign-in guard |
 | `Sources/FreeRDPBridge` | C bridge to FreeRDP |
 | `Sources/ErgoRDPSession` | Swift wrapper around one remote session |
 | `Sources/ErgoRDP` | The app |
-| `Sources/ergordp-inspect` | Command-line tool that prints how a `.rdg` or `.rdp` file is read |
+| `Sources/ergordp-inspect` | Command-line tool that prints how a `.rdg` or `.rdp` file, or Windows App's list of PCs, is read |
 
 ## Not affiliated with Microsoft
 

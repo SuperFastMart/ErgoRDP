@@ -37,7 +37,11 @@ struct ErgoRDPApp: App {
                 Divider()
                 Button("Import RDCMan File…") { state.chooseFilesToImport() }
                     .keyboardShortcut("o")
-                Button("Import from Windows App…") { state.chooseWindowsAppFilesToImport() }
+                Button("Import from Windows App…") { state.importFromWindowsApp() }
+                Divider()
+                Button("Export Connection File…") { state.exportFile() }
+                    .keyboardShortcut("e", modifiers: [.command, .shift])
+                    .disabled(state.fileToExport == nil)
             }
             CommandMenu("Connection") {
                 Button("Connect") {
