@@ -200,22 +200,66 @@ final class AppState: ObservableObject {
     /// exported .rdp files instead.
     func importFromWindowsApp() {
         do {
-            let library = try WindowsAppLibrary.read()
-            if library.pcs.isEmpty && library.skipped.isEmpty {
-                chooseRDPFilesToImport()
-            } else {
-                windowsAppImport = WindowsAppImport(library: library, known: knownAddresses)
-            }
+            offer(try WindowsAppLibrary.read())
         } catch WindowsAppError.notFound {
             chooseRDPFilesToImport()
+        } catch WindowsAppError.notAllowed {
+            askToReadWindowsApp()
         } catch {
-            let question = NSAlert()
-            question.messageText = "Windows App’s PCs could not be read"
-            question.informativeText = error.localizedDescription + "\n\nYou can also export PCs from Windows App as .rdp files and import those."
-            question.addButton(withTitle: "Choose RDP Files…")
-            question.addButton(withTitle: "Cancel")
-            if question.runModal() == .alertFirstButtonReturn { chooseRDPFilesToImport() }
+            offerRDPFilesInstead(because: error.localizedDescription)
         }
+    }
+
+    private func offer(_ library: WindowsAppLibrary) {
+        if library.pcs.isEmpty && library.skipped.isEmpty {
+            chooseRDPFilesToImport()
+        } else {
+            windowsAppImport = WindowsAppImport(library: library, known: knownAddresses)
+        }
+    }
+
+    /// macOS keeps one app out of another's data unless the user picks that data themselves,
+    /// so show the folder Windows App keeps its PCs in and let them confirm it.
+    private func askToReadWindowsApp() {
+        let question = NSAlert()
+        question.messageText = "macOS needs your OK to read Windows App’s PCs"
+        question.informativeText = "The next window shows the folder Windows App keeps them in. Click Allow there without choosing anything else.\n\nOr export PCs from Windows App as .rdp files and import those."
+        question.addButton(withTitle: "Continue")
+        question.addButton(withTitle: "Choose RDP Files…")
+        question.addButton(withTitle: "Cancel")
+        switch question.runModal() {
+        case .alertFirstButtonReturn: break
+        case .alertSecondButtonReturn: return chooseRDPFilesToImport()
+        default: return
+        }
+
+        let database = WindowsAppLibrary.databaseURL
+        let panel = NSOpenPanel()
+        panel.title = "Allow ErgoRDP to Read Windows App’s PCs"
+        panel.message = "Click Allow to let ErgoRDP read the PCs saved in Windows App. Nothing in this folder is changed."
+        panel.prompt = "Allow"
+        panel.directoryURL = database.deletingLastPathComponent()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.showsHiddenFiles = true
+        guard panel.runModal() == .OK, let folder = panel.url else { return }
+        do {
+            offer(try WindowsAppLibrary.read(databaseAt: folder.appendingPathComponent(database.lastPathComponent)))
+        } catch WindowsAppError.notFound {
+            offerRDPFilesInstead(because: "That folder does not hold Windows App’s PCs.")
+        } catch {
+            offerRDPFilesInstead(because: error.localizedDescription)
+        }
+    }
+
+    private func offerRDPFilesInstead(because reason: String) {
+        let question = NSAlert()
+        question.messageText = "Windows App’s PCs could not be read"
+        question.informativeText = reason + "\n\nYou can also export PCs from Windows App as .rdp files and import those."
+        question.addButton(withTitle: "Choose RDP Files…")
+        question.addButton(withTitle: "Cancel")
+        if question.runModal() == .alertFirstButtonReturn { chooseRDPFilesToImport() }
     }
 
     func chooseRDPFilesToImport() {

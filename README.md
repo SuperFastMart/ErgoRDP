@@ -186,8 +186,9 @@ Windows App on this Mac, with the ones you already have left unticked. Tick
 the ones you want and choose where they go: a new connection file that keeps
 Windows App's groups, or a group you already have.
 
-macOS may ask whether ErgoRDP can access data from other apps. That is this
-list being read; nothing in Windows App is changed.
+macOS keeps apps out of each other's data, so ErgoRDP may first show the
+folder Windows App keeps its list in and ask you to click **Allow**. Nothing
+in Windows App is changed.
 
 ErgoRDP takes each PC's name, address and port, the account it signs in with,
 its gateway, and whether it uses the console session and the clipboard.

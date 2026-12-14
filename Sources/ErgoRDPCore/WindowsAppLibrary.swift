@@ -47,13 +47,16 @@ public struct WindowsAppLibrary: Equatable {
     public static func read(databaseAt url: URL = databaseURL) throws -> WindowsAppLibrary {
         let manager = FileManager.default
         guard manager.fileExists(atPath: url.path) else {
-            // macOS reports a file it will not let ErgoRDP see as missing. Asking what is in
-            // the folder tells that apart from Windows App never having been used.
+            // macOS can report a file it will not let ErgoRDP see as missing. Asking what is in
+            // the folder tells that apart from Windows App never having been used: only a
+            // folder that is not there fails as "no such file".
             do {
                 _ = try manager.contentsOfDirectory(atPath: url.deletingLastPathComponent().path)
-            } catch let error as CocoaError where error.code == .fileReadNoPermission {
+            } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+                throw WindowsAppError.notFound
+            } catch {
                 throw WindowsAppError.notAllowed
-            } catch {}
+            }
             throw WindowsAppError.notFound
         }
 
@@ -61,20 +64,28 @@ public struct WindowsAppLibrary: Equatable {
         let folder = manager.temporaryDirectory.appendingPathComponent("ergordp-windows-app-\(UUID().uuidString)", isDirectory: true)
         defer { try? manager.removeItem(at: folder) }
         let copy = folder.appendingPathComponent("copy.sqlite")
+        var contents: [(suffix: String, data: Data)] = []
         do {
-            try manager.createDirectory(at: folder, withIntermediateDirectories: true)
             var total = 0
             for suffix in ["", "-wal"] {
                 let source = URL(fileURLWithPath: url.path + suffix)
                 guard manager.fileExists(atPath: source.path) else { continue }
                 total += (try source.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
                 guard total <= maximumBytes else { throw WindowsAppError.notRecognised }
-                try manager.copyItem(at: source, to: URL(fileURLWithPath: copy.path + suffix))
+                contents.append((suffix, try Data(contentsOf: source, options: .mappedIfSafe)))
             }
         } catch let error as WindowsAppError {
             throw error
-        } catch let error as CocoaError where error.code == .fileReadNoPermission {
+        } catch {
+            // The file is there and cannot be read: macOS keeps one app out of another's data
+            // until the user allows it.
             throw WindowsAppError.notAllowed
+        }
+        do {
+            try manager.createDirectory(at: folder, withIntermediateDirectories: true)
+            for (suffix, data) in contents {
+                try data.write(to: URL(fileURLWithPath: copy.path + suffix))
+            }
         } catch {
             throw WindowsAppError.notRecognised
         }
@@ -184,7 +195,7 @@ public enum WindowsAppError: Error, LocalizedError, Equatable {
     public var errorDescription: String? {
         switch self {
         case .notFound: return "Windows App has no saved PCs on this Mac."
-        case .notAllowed: return "macOS did not let ErgoRDP read Windows App’s PCs. Try again and choose Allow when macOS asks."
+        case .notAllowed: return "macOS did not let ErgoRDP read Windows App’s PCs."
         case .notRecognised: return "This version of Windows App keeps its PCs in a form ErgoRDP does not recognise."
         }
     }
