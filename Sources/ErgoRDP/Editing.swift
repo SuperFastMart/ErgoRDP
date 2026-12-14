@@ -115,9 +115,101 @@ extension AppState {
         change(node) { try node.update(name: name, displayName: displayName, comment: comment) }
     }
 
+    // MARK: Arranging
+
+    /// Moves a group or server under `newParent`, in front of the child now at `index` there
+    /// or at the end. Says why when it cannot.
+    @discardableResult
+    func move(_ node: RDGNode, to newParent: RDGNode, at index: Int? = nil) -> Bool {
+        if let problem = node.moveProblem(to: newParent) {
+            alert = AlertInfo(title: "“\(node.title)” cannot go there", message: problem)
+            return false
+        }
+        let left = node.root
+        let joinsAnotherGroup = node.parent !== newParent
+        do {
+            try node.move(to: newParent, at: index)
+            // A server moved into a group signs in as that group does.
+            if joinsAnotherGroup { try node.adoptInheritedAccount() }
+            try newParent.save()
+            if left !== newParent.root { try left.save() }
+        } catch {
+            alert = AlertInfo(title: "The change could not be saved", message: error.localizedDescription)
+            treeChanged()
+            return false
+        }
+        expanded.insert(newParent.id)
+        selection = node.id
+        treeChanged()
+        return true
+    }
+
+    func canMoveUp(_ node: RDGNode) -> Bool {
+        guard node.kind != .file, let siblings = node.parent?.children else { return false }
+        return siblings.first !== node
+    }
+
+    func canMoveDown(_ node: RDGNode) -> Bool {
+        guard node.kind != .file, let siblings = node.parent?.children else { return false }
+        return siblings.last !== node
+    }
+
+    func moveUp(_ node: RDGNode) {
+        guard canMoveUp(node), let parent = node.parent, let index = parent.children.firstIndex(where: { $0 === node }) else { return }
+        move(node, to: parent, at: index - 1)
+    }
+
+    func moveDown(_ node: RDGNode) {
+        guard canMoveDown(node), let parent = node.parent, let index = parent.children.firstIndex(where: { $0 === node }) else { return }
+        move(node, to: parent, at: index + 2)
+    }
+
+    /// Everywhere else a group or server could go, in tree order.
+    func moveDestinations(for node: RDGNode) -> [RDGNode] {
+        guard node.kind != .file else { return [] }
+        return files.flatMap(\.allNodes).filter { $0 !== node.parent && node.canMove(to: $0) }
+    }
+
+    func sortChildren(of node: RDGNode) {
+        change(node) { node.sortChildren() }
+    }
+
+    /// Carries out a drop a moment after it lands, so the sidebar is not rebuilt while macOS
+    /// is still finishing the drag.
+    func finishDrop(of draggedID: UUID?, on targetID: UUID) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [self] in
+            guard let dragged = node(draggedID), let target = node(targetID) else { return }
+            drop(dragged, on: target)
+        }
+    }
+
+    /// A group or server dragged onto another row. Onto a group or file: into it. Onto a
+    /// server: in front of that server. A group dropped on a group that can only hold servers
+    /// goes in front of it instead.
+    @discardableResult
+    func drop(_ dragged: RDGNode, on target: RDGNode) -> Bool {
+        guard dragged !== target, dragged.kind != .file else { return false }
+        if target.kind == .server || (dragged.kind == .group && !dragged.canMove(to: target) && !dragged.contains(target)) {
+            guard let parent = target.parent, let index = parent.children.firstIndex(where: { $0 === target }),
+                  dragged.kind == target.kind || target.kind == .group else {
+                alert = AlertInfo(title: "“\(dragged.title)” cannot go there", message: "Drop a group onto a group or a connection file.")
+                return false
+            }
+            return move(dragged, to: parent, at: index)
+        }
+        return move(dragged, to: target)
+    }
+
+    // MARK: Accounts
+
     /// Sets what a node signs in as and, if a password was typed, saves it for that account.
-    func setCredentials(for node: RDGNode, choice: LogonChoice, password: String) -> Bool {
-        let worked = change(node) { try node.setLogon(choice) }
+    /// With `clearingOverrides`, everything inside it that set an account of its own goes
+    /// back to inheriting.
+    func setCredentials(for node: RDGNode, choice: LogonChoice, password: String, clearingOverrides: Bool = false) -> Bool {
+        let worked = change(node) {
+            try node.setLogon(choice)
+            if clearingOverrides { try node.clearLogonOverrides() }
+        }
         if worked, !password.isEmpty, case .account(let userName, let domain) = choice {
             let logon = ResolvedLogon(userName: userName, domain: domain)
             setPassword(password, for: logon, save: true)
@@ -161,6 +253,7 @@ extension AppState {
 // MARK: - Sheets
 
 struct EditorSheet: View {
+    @EnvironmentObject private var state: AppState
     let request: EditorRequest
 
     var body: some View {
@@ -186,7 +279,7 @@ struct EditorSheet: View {
                 state.update(node, name: name, displayName: "", comment: "")
             }
         case .credentials(let node):
-            CredentialsSheet(node: node)
+            CredentialsSheet(node: node, accounts: state.accountEntries.map(\.logon))
         }
     }
 }
@@ -296,21 +389,34 @@ private struct ServerSheet: View {
     }
 }
 
-/// Chooses what a server or group signs in as: its parent's account, or one of its own.
-private struct CredentialsSheet: View {
+/// Chooses what a server or group signs in as: its parent's account, or one picked from the
+/// accounts ErgoRDP knows, or a new one.
+struct CredentialsSheet: View {
     @EnvironmentObject private var state: AppState
     let node: RDGNode
-    @State private var usesOwnAccount: Bool
-    @State private var userName: String
-    @State private var domain: String
-    @State private var password = ""
+    /// Accounts to choose from, as they were when the sheet opened.
+    private let accounts: [ResolvedLogon]
+    private let overrides: [RDGNode]
 
-    init(node: RDGNode) {
+    private static let newAccount = "\u{0}new"
+
+    @State private var usesOwnAccount: Bool
+    /// An account key, or `newAccount`.
+    @State private var picked: String
+    @State private var userName = ""
+    @State private var domain = ""
+    @State private var password = ""
+    @State private var clearOverrides = false
+
+    init(node: RDGNode, accounts: [ResolvedLogon]) {
         self.node = node
+        self.overrides = node.logonOverrides
         let own = node.logon != nil ? node.resolveLogon().logon : nil
+        var known = accounts
+        if let own, !known.contains(where: { $0.accountKey == own.accountKey }) { known.insert(own, at: 0) }
+        self.accounts = known
         _usesOwnAccount = State(initialValue: node.logon != nil)
-        _userName = State(initialValue: own?.userName ?? "")
-        _domain = State(initialValue: own?.domain ?? "")
+        _picked = State(initialValue: own?.accountKey ?? known.first?.accountKey ?? Self.newAccount)
     }
 
     private var inheritedDescription: String {
@@ -321,14 +427,29 @@ private struct CredentialsSheet: View {
         return "Same as “\(parent.title)”: none set, ask when connecting"
     }
 
-    private var canSubmit: Bool {
-        !usesOwnAccount || !userName.trimmingCharacters(in: .whitespaces).isEmpty
+    /// The account the sheet would set.
+    private var chosen: ResolvedLogon? {
+        if picked == Self.newAccount {
+            let name = userName.trimmingCharacters(in: .whitespaces)
+            return name.isEmpty ? nil : ResolvedLogon(userName: name, domain: domain.trimmingCharacters(in: .whitespaces))
+        }
+        return accounts.first { $0.accountKey == picked }
     }
+
+    private var canSubmit: Bool { !usesOwnAccount || chosen != nil }
 
     private var scope: String {
         if node.kind == .server { return "Applies to this server only." }
         let count = node.servers.count
         return "Applies to the \(count == 1 ? "1 server" : "\(count) servers") in “\(node.title)”, except any that set their own."
+    }
+
+    private var overridesLabel: String {
+        let names = overrides.prefix(3).map(\.title).joined(separator: ", ")
+        let rest = overrides.count > 3 ? " and \(overrides.count - 3) more" : ""
+        return overrides.count == 1
+            ? "Also remove the account set on \(names)"
+            : "Also remove the accounts set on \(overrides.count) items inside: \(names)\(rest)"
     }
 
     var body: some View {
@@ -342,32 +463,48 @@ private struct CredentialsSheet: View {
             .pickerStyle(.radioGroup)
             .labelsHidden()
 
-            Form {
-                TextField("User name", text: $userName)
-                TextField("Domain", text: $domain, prompt: Text("Optional"))
-                SecureField("Password", text: $password, prompt: Text("Optional"))
-            }
-            .disabled(!usesOwnAccount)
-            .padding(.leading, 18)
-            .onSubmit(submit)
-
-            if usesOwnAccount {
-                let known = state.accounts.map(\.logon)
-                if !known.isEmpty {
-                    Menu("Use an Account Already in ErgoRDP") {
-                        ForEach(known, id: \.accountKey) { logon in
-                            Button(logon.account) {
-                                userName = logon.userName
-                                domain = logon.domain
-                            }
-                        }
+            VStack(alignment: .leading, spacing: 10) {
+                Picker("Account", selection: $picked) {
+                    ForEach(accounts, id: \.accountKey) { logon in
+                        Text(logon.account).tag(logon.accountKey)
                     }
-                    .fixedSize()
-                    .padding(.leading, 18)
+                    if !accounts.isEmpty { Divider() }
+                    Text("New account…").tag(Self.newAccount)
+                }
+                .labelsHidden()
+                .fixedSize()
+
+                if picked == Self.newAccount {
+                    Form {
+                        TextField("User name", text: $userName)
+                        TextField("Domain", text: $domain, prompt: Text("Optional"))
+                    }
+                    .onSubmit(submit)
+                }
+
+                HStack(spacing: 8) {
+                    Text("Password")
+                    SecureField("Password", text: $password, prompt: Text(passwordPrompt))
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 230)
+                        .onSubmit(submit)
+                    if let chosen, state.hasSavedPassword(chosen) {
+                        Label("Saved in Keychain", systemImage: "checkmark.circle.fill")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
+            .disabled(!usesOwnAccount)
+            .padding(.leading, 20)
 
-            Text("\(scope) A password typed here is saved in your Mac’s Keychain; leave it empty to keep the saved one, or to be asked when you connect.")
+            if !overrides.isEmpty {
+                Toggle(overridesLabel, isOn: $clearOverrides)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Text("\(scope) Passwords are kept in your Mac’s Keychain.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -375,13 +512,19 @@ private struct CredentialsSheet: View {
             SheetButtons(action: "Save", canSubmit: canSubmit, submit: submit)
         }
         .padding(20)
-        .frame(width: 460)
+        .frame(width: 480)
+    }
+
+    private var passwordPrompt: String {
+        if let chosen, state.hasSavedPassword(chosen) { return "Leave empty to keep" }
+        return "Optional: asked when you connect"
     }
 
     private func submit() {
         guard canSubmit else { return }
-        let choice: LogonChoice = usesOwnAccount ? .account(userName: userName, domain: domain) : .inherit
-        if state.setCredentials(for: node, choice: choice, password: usesOwnAccount ? password : "") {
+        var choice = LogonChoice.inherit
+        if usesOwnAccount, let chosen { choice = .account(userName: chosen.userName, domain: chosen.domain) }
+        if state.setCredentials(for: node, choice: choice, password: usesOwnAccount ? password : "", clearingOverrides: clearOverrides) {
             state.editor = nil
         }
     }

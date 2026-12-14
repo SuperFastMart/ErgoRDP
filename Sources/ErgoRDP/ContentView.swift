@@ -1,5 +1,6 @@
 import SwiftUI
 import ErgoRDPCore
+import UniformTypeIdentifiers
 
 struct ContentView: View {
     @EnvironmentObject private var state: AppState
@@ -129,10 +130,26 @@ struct NodeRow: View {
     @EnvironmentObject private var state: AppState
     let node: RDGNode
 
+    /// What a dragged row carries: its own id, so a drop knows what was dragged. Declared on
+    /// the row itself, not on its label, so the sidebar starts the drag; a drag started by
+    /// the label stopped working after the first move. Connection files stay where they are.
+    private var dragProvider: NSItemProvider? {
+        guard node.kind != .file else { return nil }
+        state.draggedNodeID = node.id
+        let id = Data(node.id.uuidString.utf8)
+        let provider = NSItemProvider()
+        provider.registerDataRepresentation(forTypeIdentifier: UTType.ergoNode.identifier, visibility: .all) { finish in
+            finish(id, nil)
+            return nil
+        }
+        return provider
+    }
+
     var body: some View {
         if node.kind == .server {
             NodeLabel(node: node)
                 .tag(node.id)
+                .itemProvider { dragProvider }
         } else {
             DisclosureGroup(isExpanded: state.expansion(of: node)) {
                 ForEach(node.children) { child in
@@ -142,6 +159,7 @@ struct NodeRow: View {
                 NodeLabel(node: node)
             }
             .tag(node.id)
+            .itemProvider { dragProvider }
         }
     }
 }
@@ -150,8 +168,41 @@ struct NodeLabel: View {
     @EnvironmentObject private var state: AppState
     let node: RDGNode
     var showPath = false
+    @State private var isDropTarget = false
 
     var body: some View {
+        let _ = state.treeRevision
+        row
+            .padding(.vertical, 1)
+            .background(isDropTarget ? Color.accentColor.opacity(0.25) : Color.clear, in: RoundedRectangle(cornerRadius: 5))
+            .contentShape(Rectangle())
+            .onDrop(of: [.ergoNode], isTargeted: $isDropTarget) { providers in
+                guard !showPath else { return false }
+                let noted = state.draggedNodeID
+                state.draggedNodeID = nil
+                let target = node.id
+                let type = UTType.ergoNode.identifier
+                guard let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(type) }) else {
+                    guard noted != nil else { return false }
+                    state.finishDrop(of: noted, on: target)
+                    return true
+                }
+                _ = provider.loadDataRepresentation(forTypeIdentifier: type) { data, _ in
+                    let carried = data.flatMap { String(data: $0, encoding: .utf8) }.flatMap(UUID.init(uuidString:))
+                    Task { @MainActor in AppState.shared.finishDrop(of: carried ?? noted, on: target) }
+                }
+                return true
+            }
+    }
+
+    /// Shown on anything that names its own account instead of inheriting one.
+    private var ownAccount: String? {
+        guard node.logon != nil else { return nil }
+        if let logon = node.resolveLogon().logon { return "Signs in as \(logon.account), set here" }
+        return "Sets an account of its own"
+    }
+
+    private var row: some View {
         HStack(spacing: 6) {
             Label {
                 VStack(alignment: .leading, spacing: 1) {
@@ -168,6 +219,12 @@ struct NodeLabel: View {
                 Image(systemName: icon)
             }
             Spacer(minLength: 4)
+            if let ownAccount {
+                Image(systemName: "key.fill")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .help(ownAccount)
+            }
             if node.kind == .server {
                 StatusDot(status: SessionStatus(state: state, server: node))
             } else {
@@ -208,11 +265,13 @@ struct NodeMenu: View {
             }
             Divider()
             Button("Edit…") { state.editor = .edit(node) }
-            Button("Set Credentials…") { state.editor = .credentials(node) }
+            SignInAsMenu(node: node)
             Button("Copy Address") {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(node.name, forType: .string)
             }
+            Divider()
+            ArrangeItems(node: node)
             Divider()
             Button("Delete…") { state.delete(node) }
         } else {
@@ -227,7 +286,9 @@ struct NodeMenu: View {
                 .disabled(!node.canAddGroup)
             Divider()
             Button("Rename…") { state.editor = .edit(node) }
-            Button("Set Credentials…") { state.editor = .credentials(node) }
+            SignInAsMenu(node: node)
+            Divider()
+            ArrangeItems(node: node)
             Divider()
             if node.kind == .file {
                 Button("Export…") { state.exportFile(node) }
@@ -235,6 +296,64 @@ struct NodeMenu: View {
             } else {
                 Button("Delete…") { state.delete(node) }
             }
+        }
+    }
+}
+
+/// Picks what a group or server signs in as without opening a sheet.
+struct SignInAsMenu: View {
+    @EnvironmentObject private var state: AppState
+    let node: RDGNode
+
+    var body: some View {
+        let own = node.logon != nil ? node.resolveLogon().logon?.accountKey : nil
+        Menu("Sign In As") {
+            Toggle(inherited, isOn: Binding(
+                get: { node.logon == nil },
+                set: { _ in _ = state.setCredentials(for: node, choice: .inherit, password: "") }))
+            Divider()
+            ForEach(state.accountEntries) { entry in
+                Toggle(entry.logon.account, isOn: Binding(
+                    get: { own == entry.logon.accountKey },
+                    set: { _ in
+                        _ = state.setCredentials(
+                            for: node, choice: .account(userName: entry.logon.userName, domain: entry.logon.domain), password: "")
+                    }))
+            }
+            Divider()
+            Button("Other…") { state.editor = .credentials(node) }
+        }
+    }
+
+    private var inherited: String {
+        guard let parent = node.parent else { return "No Account (Ask When Connecting)" }
+        if let logon = parent.resolveLogon().logon { return "Same as “\(parent.title)” (\(logon.account))" }
+        return "Same as “\(parent.title)” (None)"
+    }
+}
+
+/// Move Up, Move Down, Move to, and for groups Sort by Name.
+struct ArrangeItems: View {
+    @EnvironmentObject private var state: AppState
+    let node: RDGNode
+
+    var body: some View {
+        if node.kind != .file {
+            Button("Move Up") { state.moveUp(node) }
+                .disabled(!state.canMoveUp(node))
+            Button("Move Down") { state.moveDown(node) }
+                .disabled(!state.canMoveDown(node))
+            let destinations = state.moveDestinations(for: node)
+            Menu("Move to") {
+                ForEach(destinations) { destination in
+                    Button(destination.path.joined(separator: " › ")) { state.move(node, to: destination) }
+                }
+            }
+            .disabled(destinations.isEmpty)
+        }
+        if node.kind != .server {
+            Button("Sort by Name") { state.sortChildren(of: node) }
+                .disabled(node.children.count < 2)
         }
     }
 }

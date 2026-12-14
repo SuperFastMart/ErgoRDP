@@ -204,7 +204,8 @@ public enum WindowsAppError: Error, LocalizedError, Equatable {
 public extension RDGNode {
     /// Adds PCs from Windows App. With `keepingGroups`, each goes in a group named after its
     /// group there (made if needed) and the ones in no group go in “Saved PCs”; otherwise, or
-    /// when none is in a group, they all go straight into this node.
+    /// when none is in a group, they all go straight into this node. A group made here whose
+    /// PCs all sign in with one account gets that account itself.
     /// Returns everything that was added, groups included.
     @discardableResult
     func add(_ pcs: [WindowsAppLibrary.PC], keepingGroups: Bool) throws -> [RDGNode] {
@@ -228,6 +229,8 @@ public extension RDGNode {
             }
             added.append(try parent.addServer(from: pc.file, named: pc.name))
         }
+        // An account every PC in a new group shares is set once, on the group.
+        for group in added where group.kind == .group { try group.hoistSharedAccount() }
         return added
     }
 }

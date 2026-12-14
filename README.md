@@ -33,9 +33,13 @@
 
 ## What it does
 
-- **One tree for every server.** Groups inside groups, with search.
+- **One tree for every server.** Groups inside groups, with search. Drag
+  servers and groups to where you want them.
 - **Credentials set on a folder.** Set an account once on a group and every
-  server beneath it signs in with it, unless it sets its own.
+  server beneath it signs in with it, unless it sets its own. A key marks
+  anything that sets its own.
+- **One list of your accounts**, showing where each is set, how many servers
+  use it and whether its password is saved.
 - **Sessions inside the window.** Click a server and its desktop opens in the
   main window; switch between open sessions from the sidebar.
 - **Opens your existing `.rdg` files.** Import the file Remote Desktop
@@ -199,6 +203,29 @@ password the first time you use it.
 (**Connections ▸ Export to RDP file…**) or saved by the Remote Desktop client
 on Windows: choose **Choose RDP Files Instead…** in that list, or drop the
 files on the window.
+
+## Organising
+
+Drag a server or group onto a group to move it there, or onto a connection
+file to put it at the top of that file. Dragging a server onto another server
+puts it in front of that one. Right-click for **Move Up**, **Move Down**,
+**Move to** and **Sort by Name**; the same are in the **Arrange** menu.
+
+A group holds either groups or servers, never both, so the files stay
+readable by RDCMan. A server moved into another group signs in as that group
+does, even if it had an account of its own; it keeps its own only when the
+group has none. A group you move keeps the account set on it.
+
+## Accounts
+
+**ErgoRDP ▸ Accounts…** lists every account: where it is set, how many servers
+sign in with it, and whether its password is saved. Add an account there
+ahead of time, or change or forget a password.
+
+To choose what a group or server signs in as, right-click it and pick from
+**Sign In As**, or choose **Set Credentials…** for a new account. On a group,
+**Set Credentials…** can also remove the accounts set on individual servers
+inside it, so they all follow the group.
 
 ## Sharing or backing up your connections
 

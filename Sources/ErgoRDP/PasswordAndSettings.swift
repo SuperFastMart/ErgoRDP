@@ -62,20 +62,27 @@ struct PasswordSheet: View {
 }
 
 struct SettingsView: View {
+    /// Which pane is showing; set before opening Settings to land on one.
+    @AppStorage("settingsTab") private var tab = "accounts"
+
     var body: some View {
-        TabView {
-            CredentialsSettings()
+        TabView(selection: $tab) {
+            AccountsSettings()
                 .tabItem { Label("Accounts", systemImage: "key") }
+                .tag("accounts")
             GeneralSettings()
                 .tabItem { Label("General", systemImage: "gearshape") }
+                .tag("general")
         }
-        .frame(width: 560, height: 560)
+        .frame(width: 600, height: 560)
     }
 }
 
-struct CredentialsSettings: View {
+/// Every account ErgoRDP knows: where it is set, how much uses it, and its password.
+struct AccountsSettings: View {
     @EnvironmentObject private var state: AppState
     @State private var editing: EditedAccount?
+    @State private var adding = false
 
     struct EditedAccount: Identifiable {
         let logon: ResolvedLogon
@@ -84,43 +91,158 @@ struct CredentialsSettings: View {
 
     var body: some View {
         let _ = state.credentialsRevision
-        let accounts = state.accounts
+        let _ = state.treeRevision
+        let accounts = state.accountEntries
         VStack(alignment: .leading, spacing: 10) {
             if accounts.isEmpty {
                 Spacer()
-                Text("Accounts used by your imported files appear here.")
+                Text("No accounts yet. Add one here, or set one on a group with Set Credentials….")
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity)
                 Spacer()
             } else {
-                List(accounts, id: \.logon.accountKey) { entry in
-                    let saved = state.hasSavedPassword(entry.logon)
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(entry.logon.account)
-                                .font(.body.monospaced())
-                            Text("\(entry.serverCount == 1 ? "1 server" : "\(entry.serverCount) servers") · \(saved ? "password saved" : "no password saved")")
-                                .font(.callout)
-                                .foregroundStyle(.secondary)
+                ScrollView {
+                    VStack(spacing: 0) {
+                        ForEach(Array(accounts.enumerated()), id: \.element.id) { index, entry in
+                            if index > 0 { Divider() }
+                            AccountRow(entry: entry) { editing = EditedAccount(logon: entry.logon) }
                         }
-                        Spacer()
-                        Button(saved ? "Change…" : "Set Password…") { editing = EditedAccount(logon: entry.logon) }
-                        Button("Forget") { state.forgetPassword(for: entry.logon) }
-                            .disabled(!saved)
                     }
-                    .padding(.vertical, 3)
+                    .padding(.horizontal, 12)
                 }
-                Text("Passwords are kept in your Mac’s Keychain. Passwords saved inside an .rdg file are locked to the Windows account that saved them and cannot be imported.")
+                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(.separator))
+            }
+            HStack(alignment: .firstTextBaseline) {
+                Button("Add Account…") { adding = true }
+                Spacer()
+                Text("Passwords are kept in your Mac’s Keychain, never in a connection file.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 4)
             }
         }
         .padding(16)
         .sheet(item: $editing) { account in
             SetPasswordSheet(logon: account.logon) { editing = nil }
         }
+        .sheet(isPresented: $adding) {
+            AddAccountSheet { adding = false }
+        }
+    }
+}
+
+private struct AccountRow: View {
+    @EnvironmentObject private var state: AppState
+    let entry: AccountEntry
+    let setPassword: () -> Void
+
+    var body: some View {
+        let saved = state.hasSavedPassword(entry.logon)
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: saved ? "key.fill" : "key")
+                .foregroundStyle(saved ? Color.accentColor : Color.secondary)
+                .frame(width: 18)
+                .padding(.top, 2)
+                .help(saved ? "Password saved" : "No password saved")
+            VStack(alignment: .leading, spacing: 3) {
+                Text(entry.logon.account)
+                    .font(.body.monospaced())
+                    .textSelection(.enabled)
+                Text(usage(saved: saved))
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                if !entry.setOn.isEmpty {
+                    // Where the account is named; a click shows that place in the main window.
+                    HStack(spacing: 4) {
+                        Text("Set on")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                        let shown = Array(entry.setOn.prefix(3))
+                        ForEach(Array(shown.enumerated()), id: \.element.id) { index, node in
+                            Button(node.title) { state.selection = node.id }
+                                .buttonStyle(.link)
+                                .font(.callout)
+                                .help(node.path.joined(separator: " › "))
+                            if index < shown.count - 1 {
+                                Text("·").foregroundStyle(.secondary)
+                            }
+                        }
+                        if entry.setOn.count > 3 {
+                            Text("and \(entry.setOn.count - 3) more")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .lineLimit(1)
+                }
+            }
+            Spacer()
+            Button(saved ? "Change Password…" : "Set Password…", action: setPassword)
+            if entry.serverCount == 0 && entry.setOn.isEmpty {
+                Button("Remove") { state.removeAccount(entry.logon) }
+                    .help("Take this account off the list and forget its password")
+            } else {
+                Button("Forget Password") { state.forgetPassword(for: entry.logon) }
+                    .disabled(!saved)
+            }
+        }
+        .controlSize(.small)
+        .padding(.vertical, 9)
+    }
+
+    private func usage(saved: Bool) -> String {
+        let servers: String
+        switch entry.serverCount {
+        case 0: servers = "Not used by any server"
+        case 1: servers = "1 server"
+        default: servers = "\(entry.serverCount) servers"
+        }
+        return "\(servers) · \(saved ? "password saved" : "no password saved")"
+    }
+}
+
+/// Adds an account before anything uses it, so it can be picked for a group later.
+private struct AddAccountSheet: View {
+    @EnvironmentObject private var state: AppState
+    let done: () -> Void
+    @State private var userName = ""
+    @State private var domain = ""
+    @State private var password = ""
+    @FocusState private var focused: Bool
+
+    private var canSubmit: Bool { !userName.trimmingCharacters(in: .whitespaces).isEmpty }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Add Account").font(.headline)
+            Form {
+                TextField("User name", text: $userName)
+                    .focused($focused)
+                TextField("Domain", text: $domain, prompt: Text("Optional"))
+                SecureField("Password", text: $password, prompt: Text("Optional"))
+            }
+            .onSubmit(submit)
+            Text("Pick it for a group or server with Set Credentials….")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel, action: done)
+                    .keyboardShortcut(.cancelAction)
+                Button("Add", action: submit)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!canSubmit)
+            }
+        }
+        .padding(20)
+        .frame(width: 400)
+        .onAppear { focused = true }
+    }
+
+    private func submit() {
+        guard canSubmit else { return }
+        state.addAccount(userName: userName, domain: domain, password: password)
+        done()
     }
 }
 
