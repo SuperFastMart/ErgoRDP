@@ -65,8 +65,32 @@ if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--rdp" {
     exit(found.items.isEmpty ? 1 : 0)
 }
 
+// `ergordp-inspect --windows-app [database]` prints the PCs ErgoRDP finds in Windows App's own
+// data on this Mac: what File ▸ Import from Windows App… would offer.
+if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--windows-app" {
+    do {
+        let library = CommandLine.arguments.count >= 3
+            ? try WindowsAppLibrary.read(databaseAt: URL(fileURLWithPath: CommandLine.arguments[2]))
+            : try WindowsAppLibrary.read()
+        for pc in library.pcs {
+            var line = "\(pc.group ?? "(no group)") / \(pc.title): \(pc.file.address)"
+            if let port = pc.file.port { line += " port \(port)" }
+            if let userName = pc.file.userName { line += ", signs in as \(ResolvedLogon(userName: userName, domain: pc.file.domain ?? "").account)" }
+            if let gateway = pc.file.gateway { line += ", through gateway \(gateway.hostName)" }
+            if pc.file.connectToConsole { line += ", console session" }
+            if !pc.file.redirectClipboard { line += ", clipboard off" }
+            print(line)
+        }
+        library.skipped.forEach { print("skipped \($0)") }
+        exit(0)
+    } catch {
+        print("error: \(error.localizedDescription)")
+        exit(1)
+    }
+}
+
 guard CommandLine.arguments.count == 2 else {
-    FileHandle.standardError.write(Data("usage: ergordp-inspect <file.rdg>\n       ergordp-inspect --rdp <file.rdp or folder…>\n       ergordp-inspect --frame <out.png> <FreeRDP options…>\n       ergordp-inspect --file-list <path…>\n".utf8))
+    FileHandle.standardError.write(Data("usage: ergordp-inspect <file.rdg>\n       ergordp-inspect --rdp <file.rdp or folder…>\n       ergordp-inspect --windows-app\n       ergordp-inspect --frame <out.png> <FreeRDP options…>\n       ergordp-inspect --file-list <path…>\n".utf8))
     exit(64)
 }
 

@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import Testing
 @testable import ErgoRDPCore
 
@@ -631,6 +632,26 @@ private func server(_ file: RDGNode, _ address: String) throws -> RDGNode {
         #expect(throws: RDGEditError.emptyName) { try hosts.addServer(address: "   ") }
     }
 
+    @Test func exportKeepsTheTreeAndLeavesPasswordsOut() throws {
+        let (file, url) = try editableSample()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let hosts = try group(file, "Hosts")
+        try hosts.addServer(address: "192.0.2.77", displayName: "Added")
+        #expect(String(decoding: sampleRDG, as: UTF8.self).contains("AQAAANCMnd8BFdERjHoAwE"))
+
+        let exported = try hosts.exportData()
+        #expect(!String(decoding: exported, as: UTF8.self).contains("AQAAANCMnd8BFdERjHoAwE"))
+        let reloaded = try RDGParser.parse(data: exported)
+        #expect(reloaded.allNodes.map(\.title) == file.allNodes.map(\.title))
+        #expect(reloaded.servers.map(\.name) == file.servers.map(\.name))
+        #expect(reloaded.servers.map { $0.resolveLogon().logon?.account } == file.servers.map { $0.resolveLogon().logon?.account })
+        #expect(reloaded.credentialsProfiles == file.credentialsProfiles)
+
+        // The file in the library is left as it was.
+        try file.save()
+        #expect(try String(contentsOf: url, encoding: .utf8).contains("AQAAANCMnd8BFdERjHoAwE"))
+    }
+
     @Test func newFileCanBeFilledAndReloaded() throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("ergordp-test-\(UUID().uuidString).rdg")
         defer { try? FileManager.default.removeItem(at: url) }
@@ -815,5 +836,151 @@ private func rdp(_ lines: String...) throws -> RDPFile {
         // A file chosen by hand is read whatever it is called.
         #expect(RDPImport.read([folder.appendingPathComponent("notes.txt")]).items.map(\.file.address) == ["d.example"])
         #expect(RDPImport.read([folder.appendingPathComponent("gone.rdp")]).skipped == ["gone.rdp: it could not be found"])
+    }
+}
+
+/// A database in the shape Windows App keeps, made in a folder of its own. The connection is
+/// returned still open, as it is while Windows App is running, so the newest rows are only
+/// in the changes file beside the database.
+private func windowsAppDatabase(_ statements: String...) throws -> (url: URL, close: () -> Void) {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ergordp-test-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    let url = folder.appendingPathComponent("data.sqlite")
+    var database: OpaquePointer?
+    #expect(sqlite3_open(url.path, &database) == SQLITE_OK)
+    for statement in ["PRAGMA journal_mode=WAL", "PRAGMA wal_autocheckpoint=0"] + statements {
+        var message: UnsafeMutablePointer<CChar>?
+        let result = sqlite3_exec(database, statement, nil, nil, &message)
+        #expect(result == SQLITE_OK, "\(message.map { String(cString: $0) } ?? "") in \(statement)")
+    }
+    return (url, {
+        sqlite3_close(database)
+        try? FileManager.default.removeItem(at: folder)
+    })
+}
+
+private let windowsAppSchema = [
+    """
+    CREATE TABLE ZBOOKMARKENTITY (Z_PK INTEGER PRIMARY KEY, ZADMINMODE INTEGER, ZPASTEBOARDREDIRECTIONENABLED INTEGER,
+        ZBOOKMARKFOLDER INTEGER, ZCREDENTIAL INTEGER, ZGATEWAY INTEGER, Z_FOK_BOOKMARKFOLDER INTEGER,
+        ZFRIENDLYNAME VARCHAR, ZHOSTNAME VARCHAR, ZRDPSTRING VARCHAR)
+    """,
+    "CREATE TABLE ZBOOKMARKFOLDERENTITY (Z_PK INTEGER PRIMARY KEY, ZISCOLLAPSED INTEGER, ZTITLE VARCHAR)",
+    "CREATE TABLE ZCREDENTIALENTITY (Z_PK INTEGER PRIMARY KEY, ZUSERNAME VARCHAR)",
+    "CREATE TABLE ZGATEWAYENTITY (Z_PK INTEGER PRIMARY KEY, ZCREDENTIAL INTEGER, ZHOSTNAME VARCHAR)",
+]
+
+@Suite struct WindowsAppTests {
+    private func sampleLibrary() throws -> WindowsAppLibrary {
+        let rdp = "screen mode id:i:2\ngatewayhostname:s:\ngatewayusagemethod:i:2\nusername:s:stale\nalternate shell:s:cmd.exe\nfull address:s:old.example"
+        let (url, close) = try windowsAppDatabase(
+            windowsAppSchema[0], windowsAppSchema[1], windowsAppSchema[2], windowsAppSchema[3],
+            "INSERT INTO ZBOOKMARKFOLDERENTITY VALUES (1, 0, 'Production'), (2, 0, 'lab')",
+            "INSERT INTO ZCREDENTIALENTITY VALUES (1, 'CORP\\admin'), (2, 'gw-user')",
+            "INSERT INTO ZGATEWAYENTITY VALUES (1, 2, 'gateway.example.com')",
+            // Listed out of order: the folder position decides.
+            "INSERT INTO ZBOOKMARKENTITY VALUES (1, 0, 1, 1, 1, 1, 2048, 'Web two', 'web02.example.com', '\(rdp)')",
+            "INSERT INTO ZBOOKMARKENTITY VALUES (2, 1, 0, 1, 1, NULL, 1024, 'Web one', 'web01.example.com:3390', '\(rdp)')",
+            "INSERT INTO ZBOOKMARKENTITY VALUES (3, 0, 1, 2, NULL, NULL, 1024, NULL, '192.0.2.50', '\(rdp)')",
+            "INSERT INTO ZBOOKMARKENTITY VALUES (4, 0, 1, NULL, NULL, NULL, NULL, 'Loose', 'loose.example.com', NULL)",
+            "INSERT INTO ZBOOKMARKENTITY VALUES (5, 0, 1, NULL, NULL, NULL, NULL, 'Socket', '/tmp/socket', NULL)",
+            "INSERT INTO ZBOOKMARKENTITY VALUES (6, 0, 1, NULL, NULL, NULL, NULL, 'Calc', 'apps.example.com', 'remoteapplicationmode:i:1')",
+            "INSERT INTO ZBOOKMARKENTITY VALUES (7, 0, 1, NULL, 1, NULL, NULL, 'Sneaky', 'a.example' || char(10) || 'gatewayhostname:s:evil.example', NULL)"
+        )
+        defer { close() }
+        return try WindowsAppLibrary.read(databaseAt: url)
+    }
+
+    @Test func readsPCsWithTheirGroupsAccountsAndGateways() throws {
+        let library = try sampleLibrary()
+        #expect(library.pcs.map(\.title) == ["192.0.2.50", "Web one", "Web two", "Loose", "Sneaky"])
+        #expect(library.pcs.map(\.group) == ["lab", "Production", "Production", nil, nil])
+
+        let lab = library.pcs[0]
+        #expect(lab.name == nil)
+        // No account is set in Windows App, whatever its stored .rdp text still says.
+        #expect(lab.file == RDPFile(address: "192.0.2.50"))
+
+        let one = library.pcs[1].file
+        #expect(one.address == "web01.example.com")
+        #expect(one.port == 3390)
+        #expect(one.userName == "admin")
+        #expect(one.domain == "CORP")
+        #expect(one.connectToConsole)
+        #expect(!one.redirectClipboard)
+        #expect(one.gateway == nil)
+
+        let two = library.pcs[2].file
+        #expect(two.gateway == RDPFile.Gateway(hostName: "gateway.example.com", bypassLocal: true, userName: "gw-user"))
+        #expect(!two.connectToConsole)
+        #expect(two.redirectClipboard)
+    }
+
+    @Test func leavesOutWhatCannotBeImportedAndSaysWhy() throws {
+        let library = try sampleLibrary()
+        #expect(library.skipped == [
+            "Socket: “/tmp/socket” is not a host name or address",
+            "Calc: it opens a single app, not a desktop",
+        ])
+        // A line break in a value cannot add a setting of its own.
+        #expect(library.pcs.last?.file.gateway == nil)
+    }
+
+    @Test func readsAVersionThatRecordsLess() throws {
+        let (url, close) = try windowsAppDatabase(
+            "CREATE TABLE ZBOOKMARKENTITY (Z_PK INTEGER PRIMARY KEY, ZFRIENDLYNAME VARCHAR, ZHOSTNAME VARCHAR)",
+            "INSERT INTO ZBOOKMARKENTITY VALUES (1, 'Old', 'old.example.com')"
+        )
+        defer { close() }
+        #expect(try WindowsAppLibrary.read(databaseAt: url).pcs == [
+            WindowsAppLibrary.PC(name: "Old", file: RDPFile(address: "old.example.com")),
+        ])
+    }
+
+    @Test func saysWhenThereIsNothingItCanRead() throws {
+        let missing = FileManager.default.temporaryDirectory.appendingPathComponent("ergordp-test-\(UUID().uuidString)/data.sqlite")
+        #expect(throws: WindowsAppError.notFound) { try WindowsAppLibrary.read(databaseAt: missing) }
+
+        let other = FileManager.default.temporaryDirectory.appendingPathComponent("ergordp-test-\(UUID().uuidString).sqlite")
+        defer { try? FileManager.default.removeItem(at: other) }
+        try Data("not a database at all".utf8).write(to: other)
+        #expect(throws: WindowsAppError.notRecognised) { try WindowsAppLibrary.read(databaseAt: other) }
+
+        let (unrelated, close) = try windowsAppDatabase("CREATE TABLE SOMETHING (Z_PK INTEGER PRIMARY KEY)")
+        defer { close() }
+        #expect(throws: WindowsAppError.notRecognised) { try WindowsAppLibrary.read(databaseAt: unrelated) }
+    }
+
+    @Test func aNewFileKeepsTheGroups() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("ergordp-test-\(UUID().uuidString).rdg")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let file = try RDGNode.newFile(name: "Windows App", at: url)
+        let chosen = try sampleLibrary().pcs.filter { $0.title != "Web two" }
+        let added = try file.add(chosen, keepingGroups: true)
+        #expect(added.count == 7) // three groups and four servers
+        try file.save()
+
+        let reloaded = try RDGParser.parse(contentsOf: url)
+        #expect(reloaded.children.map(\.title) == ["lab", "Production", "Saved PCs"])
+        #expect(reloaded.children.map { $0.servers.map(\.title) } == [["192.0.2.50"], ["Web one"], ["Loose", "Sneaky"]])
+        let one = try server(reloaded, "web01.example.com")
+        #expect(one.resolveLogon().logon?.account == "CORP\\admin")
+        #expect(one.connection == ConnectionSettings(port: 3390, connectToConsole: true))
+    }
+
+    @Test func anExistingGroupTakesThemAsAFlatList() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("ergordp-test-\(UUID().uuidString).rdg")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let file = try RDGNode.newFile(name: "Mine", at: url)
+        let group = try file.addGroup(name: "Servers")
+        try group.addServer(address: "10.0.0.5")
+        let added = try group.add(try sampleLibrary().pcs, keepingGroups: true)
+        #expect(added.allSatisfy { $0.kind == .server })
+        #expect(group.servers.map(\.title) == ["10.0.0.5", "192.0.2.50", "Web one", "Web two", "Loose", "Sneaky"])
+
+        // Nor are groups made when none of the PCs is in one.
+        let loose = try sampleLibrary().pcs.filter { $0.group == nil }
+        let other = try RDGNode.newFile(name: "Other", at: url)
+        #expect(try other.add(loose, keepingGroups: true).allSatisfy { $0.kind == .server })
     }
 }

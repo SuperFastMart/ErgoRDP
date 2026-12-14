@@ -80,6 +80,11 @@ public enum RDPFileParser {
     public static func parse(data: Data) throws -> RDPFile {
         guard data.count <= maximumBytes else { throw RDPFileError.tooLarge }
         guard let text = text(from: data) else { throw RDPFileError.unreadable }
+        return try parse(text: text)
+    }
+
+    /// Reads the settings from text that is already decoded.
+    static func parse(text: String) throws -> RDPFile {
         let settings = settings(in: text)
 
         if number("remoteapplicationmode", in: settings) == 1 { throw RDPFileError.remoteApp }
