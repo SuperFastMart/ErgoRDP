@@ -41,6 +41,8 @@
 - **Opens your existing `.rdg` files.** Import the file Remote Desktop
   Connection Manager (RDCMan) saved and carry on. Servers, groups and accounts
   you add are saved back in the same format.
+- **Brings your PCs over from Windows App.** Export them there and import
+  the `.rdp` files here.
 - **Connect a whole group at once**, with a guard against account lockouts: a
   password that has not worked yet is tried on one server before the rest.
 - **Passwords stay in the macOS Keychain.** They are never written to the
@@ -123,7 +125,7 @@ and where the limits are.
   off.
 - **Nothing else on the Mac is shared.** No drives, folders, printers, smart
   cards or microphone are ever redirected to a server.
-- **Connection files are treated as untrusted.** Nothing in a `.rdg` file can
+- **Connection files are treated as untrusted.** Nothing in a `.rdg` or `.rdp` file can
   add options to a connection, and files built to crash or stall a reader are
   refused.
 - **Updates are signed.** The app checks the update feed and each download
@@ -176,6 +178,22 @@ Passwords do not come across. RDCMan encrypts them so that only your Windows
 user profile can read them, so ErgoRDP asks for each account's password the
 first time you use it and then keeps it in your Keychain.
 
+## Moving from Windows App
+
+1. In Windows App, select the PCs you want to bring over and choose
+   **Connections ▸ Export to RDP file…**. It saves one `.rdp` file for each PC.
+2. In ErgoRDP, choose **File ▸ Import from Windows App…** and pick those files,
+   or the folder they are in. Dropping them on the window works too.
+
+The PCs arrive together in a new connection file. ErgoRDP takes each PC's
+name, address and port, the account it signs in with, its gateway, and whether
+it uses the console session and the clipboard. Nothing else in an `.rdp` file
+is used.
+
+Windows App leaves passwords and groups out of what it exports, so ErgoRDP
+asks for each account's password the first time you use it. `.rdp` files saved
+by the Remote Desktop client on Windows import the same way.
+
 ## Keyboard
 
 Inside a session, ⌘ acts as Ctrl for the usual shortcuts (⌘C, ⌘V, ⌘A, …), and
@@ -191,11 +209,11 @@ handled by [Sparkle](https://sparkle-project.org).
 
 | Folder | What it holds |
 | --- | --- |
-| `Sources/ErgoRDPCore` | The `.rdg` reader and writer, credential inheritance, Keychain storage, the sign-in guard |
+| `Sources/ErgoRDPCore` | The `.rdg` reader and writer, the `.rdp` importer, credential inheritance, Keychain storage, the sign-in guard |
 | `Sources/FreeRDPBridge` | C bridge to FreeRDP |
 | `Sources/ErgoRDPSession` | Swift wrapper around one remote session |
 | `Sources/ErgoRDP` | The app |
-| `Sources/ergordp-inspect` | Command-line tool that prints how a `.rdg` file is read |
+| `Sources/ergordp-inspect` | Command-line tool that prints how a `.rdg` or `.rdp` file is read |
 
 ## Not affiliated with Microsoft
 

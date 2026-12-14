@@ -150,6 +150,63 @@ public extension RDGNode {
         }
     }
 
+    /// Adds a server from a Remote Desktop (.rdp) file: its address and port, the account it
+    /// signs in with, its gateway, and whether it uses the console session and the clipboard.
+    /// `name` is what the PC was called; it becomes the display name unless it is the address.
+    @discardableResult
+    func addServer(from rdp: RDPFile, named name: String? = nil) throws -> RDGNode {
+        // The name usually comes from a file name, which can hold characters XML cannot.
+        let name = name.map { FreeRDPCommand.clean($0) }
+        let displayName = name?.caseInsensitiveCompare(rdp.address) == .orderedSame ? nil : name
+        let server = try addServer(address: rdp.address, displayName: displayName)
+        if let userName = rdp.userName {
+            try server.setLogon(.account(userName: userName, domain: rdp.domain ?? ""))
+        }
+        if rdp.port != nil || rdp.connectToConsole {
+            var children = [XMLElement(name: "connectToConsole", stringValue: rdp.connectToConsole ? "True" : "False")]
+            if let port = rdp.port { children.append(XMLElement(name: "port", stringValue: String(port))) }
+            server.addSettings("connectionSettings", children)
+            server.connection = ConnectionSettings(port: rdp.port, connectToConsole: rdp.connectToConsole)
+        }
+        if let gateway = rdp.gateway {
+            var children = [
+                XMLElement(name: "enabled", stringValue: "True"),
+                XMLElement(name: "hostName", stringValue: gateway.hostName),
+                XMLElement(name: "logonMethod", stringValue: "Any"),
+                XMLElement(name: "localBypass", stringValue: gateway.bypassLocal ? "True" : "False"),
+                XMLElement(name: "credSharing", stringValue: "True"),
+            ]
+            var logon: LogonSource?
+            if let userName = gateway.userName {
+                let profile = XMLElement(name: "profileName", stringValue: "Custom")
+                profile.addAttribute(XMLNode.attribute(withName: "scope", stringValue: "Local") as! XMLNode)
+                children += [
+                    profile,
+                    XMLElement(name: "userName", stringValue: userName),
+                    // As with the server's own account, the password lives in the Keychain.
+                    XMLElement(name: "password"),
+                    XMLElement(name: "domain", stringValue: gateway.domain ?? ""),
+                ]
+                logon = .custom(userName: userName, domain: gateway.domain ?? "")
+            }
+            server.addSettings("gatewaySettings", children)
+            server.gateway = GatewaySettings(enabled: true, hostName: gateway.hostName, logon: logon)
+        }
+        if !rdp.redirectClipboard {
+            server.addSettings("localResources", [XMLElement(name: "redirectClipboard", stringValue: "False")])
+            server.localResources = LocalResourcesSettings(redirectClipboard: false)
+        }
+        return server
+    }
+
+    /// Appends a settings block that this node defines itself instead of inheriting.
+    private func addSettings(_ name: String, _ children: [XMLElement]) {
+        let settings = XMLElement(name: name)
+        settings.addAttribute(XMLNode.attribute(withName: "inherit", stringValue: "None") as! XMLNode)
+        children.forEach { settings.addChild($0) }
+        element?.addChild(settings)
+    }
+
     /// Removes this group or server (and everything in it) from its parent.
     func remove() throws {
         guard kind != .file, let parent, let element, let parentElement = parent.element else {

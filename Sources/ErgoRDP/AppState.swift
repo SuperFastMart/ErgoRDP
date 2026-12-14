@@ -186,6 +186,90 @@ final class AppState: ObservableObject {
         if panel.runModal() == .OK { importFiles(panel.urls) }
     }
 
+    func chooseWindowsAppFilesToImport() {
+        let panel = NSOpenPanel()
+        panel.title = "Import from Windows App"
+        panel.message = "In Windows App, select your PCs and choose Connections ▸ Export to RDP file…\nThen choose the exported files here, or the folder they are in."
+        panel.prompt = "Import"
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = true
+        panel.allowedContentTypes = [.rdp]
+        if panel.runModal() == .OK { importRDPFiles(panel.urls) }
+    }
+
+    /// Whether ErgoRDP can import this: an .rdg file, an .rdp file, or a folder of .rdp files.
+    static func canImport(_ url: URL) -> Bool {
+        ["rdg", "rdp"].contains(url.pathExtension.lowercased()) || isFolder(url)
+    }
+
+    private static func isFolder(_ url: URL) -> Bool {
+        (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+    }
+
+    /// Imports whatever was dropped or opened: .rdg files as they are, .rdp files and folders
+    /// of them together as one new connection file.
+    func importAny(_ urls: [URL]) {
+        let connectionFiles = urls.filter { $0.pathExtension.lowercased() == "rdg" }
+        let exported = urls.filter { $0.pathExtension.lowercased() == "rdp" || Self.isFolder($0) }
+        if !connectionFiles.isEmpty { importFiles(connectionFiles) }
+        if !exported.isEmpty { importRDPFiles(exported) }
+    }
+
+    /// Makes a new connection file holding one server for each .rdp file.
+    func importRDPFiles(_ urls: [URL]) {
+        let found = RDPImport.read(urls)
+        guard !found.items.isEmpty else {
+            let reasons = found.skipped.isEmpty ? "No .rdp files were found." : Self.summary(of: found.skipped)
+            alert = AlertInfo(title: "Nothing was imported", message: reasons)
+            return
+        }
+        // A single folder gives the file its name; otherwise say where the PCs came from.
+        let name = urls.count == 1 && Self.isFolder(urls[0]) ? urls[0].lastPathComponent : "Windows App"
+        var created: URL?
+        do {
+            try FileManager.default.createDirectory(at: libraryURL, withIntermediateDirectories: true)
+            let url = unusedLibraryURL(forFileNamed: name)
+            let file = try RDGNode.newFile(name: name, at: url)
+            created = url
+            for item in found.items {
+                try file.addServer(from: item.file, named: item.name)
+            }
+            try file.save()
+            add(file: file)
+            selection = file.id
+        } catch {
+            if let created { try? FileManager.default.removeItem(at: created) }
+            alert = AlertInfo(title: "Import failed", message: error.localizedDescription)
+            return
+        }
+        if !found.skipped.isEmpty {
+            let count = found.items.count
+            alert = AlertInfo(
+                title: count == 1 ? "1 PC was imported, some files were not" : "\(count) PCs were imported, some files were not",
+                message: Self.summary(of: found.skipped))
+        }
+    }
+
+    /// The first few reasons, so a long list still fits in an alert.
+    private static func summary(of lines: [String]) -> String {
+        var shown = Array(lines.prefix(10))
+        if lines.count > 10 { shown.append("…and \(lines.count - 10) more") }
+        return shown.joined(separator: "\n")
+    }
+
+    /// A place in the library for a new connection file: safe on disk and not already taken.
+    func unusedLibraryURL(forFileNamed name: String) -> URL {
+        let base = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            .components(separatedBy: CharacterSet(charactersIn: "/:\\")).joined(separator: "-")
+        var url = libraryURL.appendingPathComponent("\(base).rdg")
+        var counter = 2
+        while FileManager.default.fileExists(atPath: url.path) {
+            url = libraryURL.appendingPathComponent("\(base) \(counter).rdg")
+            counter += 1
+        }
+        return url
+    }
+
     func importFiles(_ urls: [URL]) {
         var failures: [String] = []
         for url in urls {

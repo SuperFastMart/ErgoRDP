@@ -6,6 +6,8 @@ import UniformTypeIdentifiers
 extension UTType {
     /// Remote Desktop Connection Manager connection file. Declared in Info.plist.
     static let rdg = UTType(importedAs: "com.microsoft.rdcman.rdg", conformingTo: .xml)
+    /// Remote Desktop connection file, as exported by Windows App.
+    static let rdp = UTType(filenameExtension: "rdp") ?? .data
 }
 
 @main
@@ -35,6 +37,7 @@ struct ErgoRDPApp: App {
                 Divider()
                 Button("Import RDCMan File…") { state.chooseFilesToImport() }
                     .keyboardShortcut("o")
+                Button("Import from Windows App…") { state.chooseWindowsAppFilesToImport() }
             }
             CommandMenu("Connection") {
                 Button("Connect") {
@@ -92,8 +95,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
-        let files = urls.filter { $0.pathExtension.lowercased() == "rdg" }
-        Task { @MainActor in AppState.shared.importFiles(files) }
+        Task { @MainActor in AppState.shared.importAny(urls.filter(AppState.canImport)) }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
