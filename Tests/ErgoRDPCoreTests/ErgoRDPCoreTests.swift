@@ -951,6 +951,21 @@ private let windowsAppSchema = [
         #expect(throws: WindowsAppError.notRecognised) { try WindowsAppLibrary.read(databaseAt: unrelated) }
     }
 
+    @Test func saysWhenItIsNotAllowedToRead() throws {
+        // A database that is there but cannot be opened, as when macOS blocks the read.
+        let (url, close) = try windowsAppDatabase(windowsAppSchema[0])
+        defer { close() }
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: url.path)
+        #expect(throws: WindowsAppError.notAllowed) { try WindowsAppLibrary.read(databaseAt: url) }
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: url.path)
+
+        // Or one whose folder cannot be looked into at all.
+        let folder = url.deletingLastPathComponent()
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: folder.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path) }
+        #expect(throws: WindowsAppError.notAllowed) { try WindowsAppLibrary.read(databaseAt: url) }
+    }
+
     @Test func aNewFileKeepsTheGroups() throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("ergordp-test-\(UUID().uuidString).rdg")
         defer { try? FileManager.default.removeItem(at: url) }
