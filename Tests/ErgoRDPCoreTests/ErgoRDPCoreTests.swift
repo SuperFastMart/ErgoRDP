@@ -632,6 +632,166 @@ private func server(_ file: RDGNode, _ address: String) throws -> RDGNode {
         #expect(throws: RDGEditError.emptyName) { try hosts.addServer(address: "   ") }
     }
 
+    @Test func movingWithinAGroupReorders() throws {
+        let (file, url) = try editableSample()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let hosts = try group(file, "Hosts")
+        let second = try server(file, "192.0.2.11")
+        try second.move(to: hosts, at: 0)
+        #expect(hosts.children.map(\.name) == ["192.0.2.11", "192.0.2.10"])
+        try file.save()
+        #expect(try group(try RDGParser.parse(contentsOf: url), "Hosts").children.map(\.name) == ["192.0.2.11", "192.0.2.10"])
+
+        // To the end, and onto its own place (nothing to do).
+        try second.move(to: hosts)
+        #expect(hosts.children.map(\.name) == ["192.0.2.10", "192.0.2.11"])
+        try second.move(to: hosts, at: 1)
+        #expect(hosts.children.map(\.name) == ["192.0.2.10", "192.0.2.11"])
+        // In front of the child now at that position.
+        try (try server(file, "192.0.2.10")).move(to: hosts, at: 2)
+        #expect(hosts.children.map(\.name) == ["192.0.2.11", "192.0.2.10"])
+    }
+
+    @Test func aMovedServerInheritsFromItsNewGroup() throws {
+        let (file, url) = try editableSample()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let moved = try server(file, "192.0.2.11")
+        #expect(moved.resolveLogon().logon?.account == "corp\\admin")
+        try moved.move(to: try group(file, "Branch"), at: 1)
+        try file.save()
+
+        for tree in [file, try RDGParser.parse(contentsOf: url)] {
+            #expect(try group(tree, "Hosts").children.map(\.name) == ["192.0.2.10"])
+            #expect(try group(tree, "Branch").children.map(\.name) == ["198.51.100.5", "192.0.2.11", "198.51.100.6"])
+            let server = try server(tree, "192.0.2.11")
+            #expect(server.resolveLogon().logon?.account == "branch.example\\jane")
+            #expect(server.effective(\.gateway)?.value.hostName == "gw.example.com")
+            // Its own settings travel with it.
+            #expect(server.connection == ConnectionSettings(port: 3390, connectToConsole: true))
+        }
+    }
+
+    @Test func movesThatWouldBreakTheFileAreRefused() throws {
+        let (file, url) = try editableSample()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let datacentre = try group(file, "Datacentre"), hosts = try group(file, "Hosts"), branch = try group(file, "Branch")
+        let aServer = try server(file, "198.51.100.5")
+        #expect(!aServer.canMove(to: datacentre))   // holds groups
+        #expect(!hosts.canMove(to: branch))         // holds servers
+        #expect(!datacentre.canMove(to: hosts))     // into itself
+        #expect(!datacentre.canMove(to: datacentre))
+        #expect(!hosts.canMove(to: aServer))
+        #expect(!file.canMove(to: datacentre))
+        #expect(aServer.canMove(to: hosts))
+        #expect(branch.canMove(to: datacentre))
+        #expect(!hosts.canMove(to: file))           // the file holds a server of its own
+        #expect(throws: RDGEditError.self) { try aServer.move(to: datacentre) }
+        #expect(branch.children.map(\.name) == ["198.51.100.5", "198.51.100.6"])
+    }
+
+    @Test func aGroupMovedToAnotherFileKeepsItsAccount() throws {
+        let (file, url) = try editableSample()
+        let otherURL = FileManager.default.temporaryDirectory.appendingPathComponent("ergordp-test-\(UUID().uuidString).rdg")
+        defer { [url, otherURL].forEach { try? FileManager.default.removeItem(at: $0) } }
+        let other = try RDGNode.newFile(name: "Other", at: otherURL)
+        let datacentre = try group(file, "Datacentre")
+        #expect(datacentre.logon == .profile(name: "corp\\admin", scope: "File"))
+
+        try datacentre.move(to: other)
+        try file.save()
+        try other.save()
+
+        let left = try RDGParser.parse(contentsOf: url), joined = try RDGParser.parse(contentsOf: otherURL)
+        #expect(!left.allNodes.contains { $0.name == "Datacentre" || $0.name == "192.0.2.10" })
+        #expect(left.children.map(\.name) == ["Branch", "loose.example.com"])
+        for tree in [other, joined] {
+            // The profile it named lives in the file it left, so the account is written out.
+            #expect(try group(tree, "Datacentre").logon == .custom(userName: "admin", domain: "corp"))
+            #expect(try server(tree, "192.0.2.10").resolveLogon().logon?.account == "corp\\admin")
+            #expect(try server(tree, "192.0.2.11").connection?.port == 3390)
+            #expect(try server(tree, "192.0.2.10").root.title == "Other")
+        }
+    }
+
+    @Test func sortingPutsChildrenInNameOrder() throws {
+        let (file, url) = try editableSample()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let branch = try group(file, "Branch")
+        #expect(branch.children.map(\.title) == ["BR-DC01", "198.51.100.6"])
+        branch.sortChildren()
+        try file.save()
+        for tree in [file, try RDGParser.parse(contentsOf: url)] {
+            #expect(try group(tree, "Branch").children.map(\.title) == ["198.51.100.6", "BR-DC01"])
+            #expect(try group(tree, "Branch").resolveLogon().logon?.account == "branch.example\\jane")
+        }
+    }
+
+    @Test func accountsSetFurtherDownCanBeCleared() throws {
+        let (file, url) = try editableSample()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let branch = try group(file, "Branch")
+        try (try server(file, "198.51.100.5")).setLogon(.account(userName: "other", domain: ""))
+        #expect(branch.logonOverrides.map(\.name) == ["198.51.100.5", "198.51.100.6"])
+        #expect(try branch.clearLogonOverrides() == 2)
+        try file.save()
+        let reloaded = try RDGParser.parse(contentsOf: url)
+        #expect(try group(reloaded, "Branch").logonOverrides.isEmpty)
+        #expect(reloaded.servers.filter { $0.parent?.name == "Branch" }.map { $0.resolveLogon().logon?.account }
+            == ["branch.example\\jane", "branch.example\\jane"])
+    }
+
+    @Test func aMovedServerCanTakeItsNewGroupsAccount() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("ergordp-test-\(UUID().uuidString).rdg")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let file = try RDGNode.newFile(name: "Lab", at: url)
+        let loose = try file.addGroup(name: "Loose"), team = try file.addGroup(name: "Team")
+        try team.setLogon(.account(userName: "ops", domain: "lab"))
+        let server = try loose.addServer(address: "192.0.2.40")
+        try server.setLogon(.account(userName: "me", domain: "home"))
+
+        // A group with no account leaves the server's own in place.
+        #expect(try !server.adoptInheritedAccount())
+        #expect(server.resolveLogon().logon?.account == "home\\me")
+
+        try server.move(to: team)
+        #expect(try server.adoptInheritedAccount())
+        try file.save()
+        for tree in [file, try RDGParser.parse(contentsOf: url)] {
+            let moved = try #require(tree.servers.first)
+            #expect(moved.logon == nil)
+            #expect(moved.resolveLogon().logon?.account == "lab\\ops")
+        }
+        // Only servers follow; a group keeps what was set on it.
+        #expect(try !team.adoptInheritedAccount())
+    }
+
+    @Test func anAccountEveryServerSharesMovesUpToTheGroup() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("ergordp-test-\(UUID().uuidString).rdg")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let file = try RDGNode.newFile(name: "Lab", at: url)
+        let same = try file.addGroup(name: "Same"), mixed = try file.addGroup(name: "Mixed"), partial = try file.addGroup(name: "Partial")
+        for address in ["10.0.0.1", "10.0.0.2"] {
+            try same.addServer(address: address).setLogon(.account(userName: "LAB\\admin", domain: ""))
+        }
+        try mixed.addServer(address: "10.0.1.1").setLogon(.account(userName: "admin", domain: "LAB"))
+        try mixed.addServer(address: "10.0.1.2").setLogon(.account(userName: "other", domain: "LAB"))
+        try partial.addServer(address: "10.0.2.1").setLogon(.account(userName: "admin", domain: "LAB"))
+        try partial.addServer(address: "10.0.2.2")
+
+        #expect(try same.hoistSharedAccount())
+        #expect(try !mixed.hoistSharedAccount())
+        #expect(try !partial.hoistSharedAccount())
+        #expect(try !file.hoistSharedAccount())   // holds groups, not servers
+        try file.save()
+
+        let reloaded = try RDGParser.parse(contentsOf: url)
+        #expect(try group(reloaded, "Same").resolveLogon().logon?.account == "LAB\\admin")
+        #expect(try group(reloaded, "Same").logonOverrides.isEmpty)
+        #expect(try group(reloaded, "Same").servers.map { $0.resolveLogon().logon?.account } == ["LAB\\admin", "LAB\\admin"])
+        #expect(try group(reloaded, "Mixed").logon == nil)
+        #expect(try group(reloaded, "Partial").servers.map { $0.resolveLogon().logon?.account } == ["LAB\\admin", nil])
+    }
+
     @Test func exportKeepsTheTreeAndLeavesPasswordsOut() throws {
         let (file, url) = try editableSample()
         defer { try? FileManager.default.removeItem(at: url) }
@@ -980,6 +1140,10 @@ private let windowsAppSchema = [
         #expect(reloaded.children.map { $0.servers.map(\.title) } == [["192.0.2.50"], ["Web one"], ["Loose", "Sneaky"]])
         let one = try server(reloaded, "web01.example.com")
         #expect(one.resolveLogon().logon?.account == "CORP\\admin")
+        // Every PC in Production signs in with that account, so the group holds it.
+        #expect(one.logon == nil)
+        #expect(one.parent?.logon == .custom(userName: "admin", domain: "CORP"))
+        #expect(reloaded.children[0].logon == nil)
         #expect(one.connection == ConnectionSettings(port: 3390, connectToConsole: true))
     }
 

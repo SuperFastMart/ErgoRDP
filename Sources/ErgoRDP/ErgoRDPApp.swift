@@ -6,6 +6,8 @@ import UniformTypeIdentifiers
 extension UTType {
     /// Remote Desktop Connection Manager connection file. Declared in Info.plist.
     static let rdg = UTType(importedAs: "com.microsoft.rdcman.rdg", conformingTo: .xml)
+    /// A group or server being dragged within ErgoRDP's own sidebar. Declared in Info.plist.
+    static let ergoNode = UTType(exportedAs: "io.github.superfastmart.ergordp.node")
     /// Remote Desktop connection file, as exported by Windows App.
     static let rdp = UTType(filenameExtension: "rdp") ?? .data
 }
@@ -43,6 +45,28 @@ struct ErgoRDPApp: App {
                     .keyboardShortcut("e", modifiers: [.command, .shift])
                     .disabled(state.fileToExport == nil)
             }
+            CommandGroup(after: .appSettings) {
+                AccountsMenuItem()
+            }
+            CommandMenu("Arrange") {
+                Button("Move Up") { state.selectedNode.map(state.moveUp) }
+                    .keyboardShortcut(.upArrow, modifiers: [.command, .option])
+                    .disabled(!(state.selectedNode.map(state.canMoveUp) ?? false))
+                Button("Move Down") { state.selectedNode.map(state.moveDown) }
+                    .keyboardShortcut(.downArrow, modifiers: [.command, .option])
+                    .disabled(!(state.selectedNode.map(state.canMoveDown) ?? false))
+                Divider()
+                Button("Sort Group by Name") {
+                    if let node = state.selectedNode { state.sortChildren(of: node.kind == .server ? (node.parent ?? node) : node) }
+                }
+                .disabled(state.selectedNode == nil)
+                Divider()
+                Button("Set Credentials…") {
+                    if let node = state.selectedNode { state.editor = .credentials(node) }
+                }
+                .keyboardShortcut("k")
+                .disabled(state.selectedNode == nil)
+            }
             CommandMenu("Connection") {
                 Button("Connect") {
                     if let node = state.selectedNode { state.connect(node) }
@@ -67,6 +91,20 @@ struct ErgoRDPApp: App {
             SettingsView()
                 .environmentObject(state)
         }
+    }
+}
+
+/// Opens Settings on the Accounts pane.
+struct AccountsMenuItem: View {
+    @Environment(\.openSettings) private var openSettings
+    @AppStorage("settingsTab") private var tab = "accounts"
+
+    var body: some View {
+        Button("Accounts…") {
+            tab = "accounts"
+            openSettings()
+        }
+        .keyboardShortcut("k", modifiers: [.command, .shift])
     }
 }
 

@@ -207,6 +207,143 @@ public extension RDGNode {
         element?.addChild(settings)
     }
 
+    // MARK: Moving
+
+    /// Why this node cannot be moved into `newParent`, or `nil` when it can.
+    func moveProblem(to newParent: RDGNode) -> String? {
+        if kind == .file { return "A connection file cannot be moved into another." }
+        if newParent.kind == .server { return "A server cannot hold anything." }
+        if contains(newParent) { return "“\(title)” cannot be moved into itself." }
+        guard element != nil, newParent.element != nil else { return RDGEditError.notEditable.errorDescription }
+        if newParent === parent { return nil }
+        if kind == .server, !newParent.canAddServer {
+            return "“\(newParent.title)” contains groups, and a group holds either groups or servers, not both. Choose one of its groups instead."
+        }
+        if kind == .group, !newParent.canAddGroup {
+            return "“\(newParent.title)” contains servers, and a group holds either groups or servers, not both."
+        }
+        return nil
+    }
+
+    func canMove(to newParent: RDGNode) -> Bool {
+        moveProblem(to: newParent) == nil
+    }
+
+    /// Moves this group or server, with everything in it, under `newParent`: in front of the
+    /// child now at `index` there, or to the end when `index` is `nil`. Moving within the same
+    /// parent reorders. Save the file it left as well as the one it joined.
+    ///
+    /// What the node inherits (its account, its gateway) now comes from its new parent. An
+    /// account that referred to a profile of the file it left is written out in full, so it
+    /// still means the same account in another file.
+    func move(to newParent: RDGNode, at index: Int? = nil) throws {
+        if let problem = moveProblem(to: newParent) { throw RDGEditError.mixedContents(problem) }
+        guard let element, let newParentElement = newParent.element, let oldParent = parent else {
+            throw RDGEditError.notEditable
+        }
+        // The child it should end up in front of, if any.
+        let before = index.flatMap { $0 < newParent.children.count ? newParent.children[max($0, 0)] : nil }
+        if before === self { return }
+
+        var profileLogons: [(node: RDGNode, logon: ResolvedLogon)] = []
+        var profileGateways: [(node: RDGNode, logon: ResolvedLogon)] = []
+        if newParent.root !== root {
+            for node in allNodes {
+                if case .profile = node.logon, let logon = node.resolveLogon().logon {
+                    profileLogons.append((node, logon))
+                }
+                if case .profile = node.gateway?.logon, let logon = node.resolveGatewayLogon() {
+                    profileGateways.append((node, logon))
+                }
+            }
+        }
+
+        element.detach()
+        oldParent.detach(self)
+        if let before, let beforeElement = before.element, let position = newParent.children.firstIndex(where: { $0 === before }) {
+            newParentElement.insertChild(element, at: beforeElement.index)
+            newParent.insert(self, at: position)
+        } else {
+            newParentElement.addChild(element)
+            newParent.append(self)
+        }
+
+        for (node, logon) in profileLogons {
+            try node.setLogon(.account(userName: logon.userName, domain: logon.domain))
+        }
+        for (node, logon) in profileGateways {
+            node.writeGatewayAccount(logon)
+        }
+    }
+
+    /// Rewrites a gateway's account in full instead of as a reference to a profile.
+    private func writeGatewayAccount(_ logon: ResolvedLogon) {
+        guard let settings = element?.elements(forName: "gatewaySettings").first else { return }
+        for name in ["profileName", "userName", "domain"] {
+            settings.elements(forName: name).forEach { settings.removeChild(at: $0.index) }
+        }
+        let profile = XMLElement(name: "profileName", stringValue: "Custom")
+        profile.addAttribute(XMLNode.attribute(withName: "scope", stringValue: "Local") as! XMLNode)
+        settings.addChild(profile)
+        settings.addChild(XMLElement(name: "userName", stringValue: logon.userName))
+        settings.addChild(XMLElement(name: "domain", stringValue: logon.domain))
+        gateway?.logon = .custom(userName: logon.userName, domain: logon.domain)
+    }
+
+    /// Puts this node's groups or servers in name order.
+    func sortChildren() {
+        guard kind != .server, let element else { return }
+        let sorted = children.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+        for child in sorted {
+            guard let childElement = child.element else { return }
+            childElement.detach()
+            element.addChild(childElement)
+        }
+        reorder(sorted)
+    }
+
+    // MARK: Accounts set further down
+
+    /// Groups and servers beneath this node that set an account of their own.
+    var logonOverrides: [RDGNode] {
+        allNodes.dropFirst().filter { $0.logon != nil }
+    }
+
+    /// Makes everything beneath this node use the account it inherits. Returns how many changed.
+    @discardableResult
+    func clearLogonOverrides() throws -> Int {
+        let overrides = logonOverrides
+        for node in overrides { try node.setLogon(.inherit) }
+        return overrides.count
+    }
+
+    /// Lets a server that names its own account follow the group it sits in instead, when that
+    /// group supplies one. With no account to inherit it keeps its own. Returns whether it changed.
+    @discardableResult
+    func adoptInheritedAccount() throws -> Bool {
+        guard kind == .server, logon != nil, parent?.resolveLogon().logon != nil else { return false }
+        try setLogon(.inherit)
+        return true
+    }
+
+    /// When every server directly in this node sets the same account, sets it once here
+    /// instead and lets the servers inherit it. Returns whether anything changed.
+    @discardableResult
+    func hoistSharedAccount() throws -> Bool {
+        let servers = children.filter { $0.kind == .server }
+        guard logon == nil, !servers.isEmpty, servers.count == children.count else { return false }
+        var shared: ResolvedLogon?
+        for server in servers {
+            guard case .custom = server.logon, let logon = server.resolveLogon().logon else { return false }
+            if let shared, shared.accountKey != logon.accountKey { return false }
+            shared = shared ?? logon
+        }
+        guard let shared else { return false }
+        try setLogon(.account(userName: shared.userName, domain: shared.domain))
+        for server in servers { try server.setLogon(.inherit) }
+        return true
+    }
+
     /// Removes this group or server (and everything in it) from its parent.
     func remove() throws {
         guard kind != .file, let parent, let element, let parentElement = parent.element else {

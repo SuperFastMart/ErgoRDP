@@ -36,6 +36,17 @@ struct PasswordPrompt: Identifiable {
     let reason: String?
 }
 
+/// One account, with where it is set and how much uses it.
+struct AccountEntry: Identifiable {
+    let logon: ResolvedLogon
+    /// Groups and servers that name this account themselves.
+    var setOn: [RDGNode] = []
+    /// Servers that sign in with it, whether they name it or inherit it.
+    var serverCount = 0
+
+    var id: String { logon.accountKey }
+}
+
 /// What Windows App holds, offered for importing.
 struct WindowsAppImport: Identifiable {
     let id = UUID()
@@ -65,6 +76,8 @@ final class AppState: ObservableObject {
     @Published var editor: EditorRequest?
     /// The PCs found in Windows App, while the sheet that chooses among them is showing.
     @Published var windowsAppImport: WindowsAppImport?
+    /// The group or server being dragged in the sidebar.
+    var draggedNodeID: UUID?
     /// Bumped when the tree's contents change, so views that show it redraw.
     @Published private(set) var treeRevision = 0
     /// Bumped whenever a saved password changes, so views re-check what is saved.
@@ -309,6 +322,7 @@ final class AppState: ObservableObject {
             let file = try RDGNode.newFile(name: "Windows App", at: url)
             created = url
             try file.add(pcs, keepingGroups: true)
+            try file.hoistSharedAccount()
             try file.save()
             add(file: file)
             selection = file.id
@@ -357,6 +371,7 @@ final class AppState: ObservableObject {
             for item in found.items {
                 try file.addServer(from: item.file, named: item.name)
             }
+            try file.hoistSharedAccount()
             try file.save()
             add(file: file)
             selection = file.id
@@ -527,6 +542,71 @@ final class AppState: ObservableObject {
             counts[logon.accountKey, default: 0] += 1
         }
         return order.map { (logons[$0]!, counts[$0] ?? 0) }
+    }
+
+    /// Accounts added by hand in the Accounts list, written `DOMAIN\user`. Not secret.
+    private static let extraAccountsKey = "extraAccounts"
+
+    private var extraAccounts: [String] {
+        get { UserDefaults.standard.stringArray(forKey: Self.extraAccountsKey) ?? [] }
+        set { UserDefaults.standard.set(newValue, forKey: Self.extraAccountsKey) }
+    }
+
+    /// Every account ErgoRDP knows: the ones the files use, in tree order, then the ones added
+    /// by hand or left with a saved password but no longer used.
+    var accountEntries: [AccountEntry] {
+        var order: [String] = []
+        var entries: [String: AccountEntry] = [:]
+        func entry(_ logon: ResolvedLogon) -> AccountEntry {
+            if entries[logon.accountKey] == nil { order.append(logon.accountKey) }
+            return entries[logon.accountKey] ?? AccountEntry(logon: logon)
+        }
+        for node in files.flatMap(\.allNodes) {
+            if node.logon != nil, let logon = node.resolveLogon().logon {
+                var found = entry(logon)
+                found.setOn.append(node)
+                entries[logon.accountKey] = found
+            }
+            if node.kind == .server, let logon = node.resolveLogon().logon {
+                var found = entry(logon)
+                found.serverCount += 1
+                entries[logon.accountKey] = found
+            }
+        }
+        let others = extraAccounts + keychain.savedAccountKeys()
+        for account in others {
+            let logon = ResolvedLogon(userName: account, domain: "")
+            guard !logon.userName.isEmpty, entries[logon.accountKey] == nil else { continue }
+            entries[logon.accountKey] = entry(logon)
+        }
+        return order.compactMap { entries[$0] }
+    }
+
+    /// Adds an account to the list before anything uses it, with its password if one was typed.
+    func addAccount(userName: String, domain: String, password: String) {
+        let logon = ResolvedLogon(
+            userName: userName.trimmingCharacters(in: .whitespaces), domain: domain.trimmingCharacters(in: .whitespaces))
+        guard !logon.userName.isEmpty else { return }
+        if !extraAccounts.contains(where: { $0.lowercased() == logon.accountKey }) {
+            extraAccounts.append(logon.account)
+        }
+        if !password.isEmpty { setPassword(password, for: logon, save: true) }
+        credentialsRevision += 1
+    }
+
+    /// Takes an account nothing uses off the list, and forgets its password.
+    func removeAccount(_ logon: ResolvedLogon) {
+        if hasSavedPassword(logon) {
+            let confirm = NSAlert()
+            confirm.messageText = "Remove \(logon.account)?"
+            confirm.informativeText = "Its saved password is forgotten too."
+            confirm.addButton(withTitle: "Remove")
+            confirm.addButton(withTitle: "Cancel")
+            guard confirm.runModal() == .alertFirstButtonReturn else { return }
+            forgetPassword(for: logon)
+        }
+        extraAccounts.removeAll { $0.lowercased() == logon.accountKey }
+        credentialsRevision += 1
     }
 
     func hasSavedPassword(_ logon: ResolvedLogon) -> Bool {

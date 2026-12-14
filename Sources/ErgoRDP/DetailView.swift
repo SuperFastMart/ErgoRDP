@@ -302,6 +302,27 @@ struct GroupDetail: View {
                     FieldName("Signs in as")
                     LogonSummary(node: group)
                 }
+                let used = accountsUsed(by: servers)
+                if used.count > 1 || (used.count == 1 && used[0].account != group.resolveLogon().logon?.account) {
+                    GridRow {
+                        FieldName("Used inside")
+                        VStack(alignment: .leading, spacing: 3) {
+                            ForEach(used, id: \.account) { entry in
+                                HStack(spacing: 6) {
+                                    Text(entry.account ?? "No account (asks when connecting)")
+                                        .font(entry.account == nil ? .body : .body.monospaced())
+                                    Text(entry.count == 1 ? "1 server" : "\(entry.count) servers")
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            if !group.logonOverrides.isEmpty {
+                                Text("\(group.logonOverrides.count == 1 ? "1 item" : "\(group.logonOverrides.count) items") inside set an account of their own. Set Credentials… can remove them.")
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
             }
 
             if servers.isEmpty {
@@ -317,6 +338,18 @@ struct GroupDetail: View {
                 .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 10))
             }
         }
+    }
+
+    /// Each account the servers sign in with, most used first.
+    private func accountsUsed(by servers: [RDGNode]) -> [(account: String?, count: Int)] {
+        var order: [String?] = []
+        var counts: [String?: Int] = [:]
+        for server in servers {
+            let account = server.resolveLogon().logon?.account
+            if counts[account] == nil { order.append(account) }
+            counts[account, default: 0] += 1
+        }
+        return order.map { ($0, counts[$0] ?? 0) }.sorted { $0.count > $1.count }
     }
 
     private func summary(count: Int, live: Int) -> String {

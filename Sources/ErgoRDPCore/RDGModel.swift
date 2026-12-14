@@ -119,6 +119,27 @@ public final class RDGNode: Identifiable {
         child.parent = nil
     }
 
+    func insert(_ child: RDGNode, at index: Int) {
+        child.parent = self
+        children.insert(child, at: min(max(index, 0), children.count))
+    }
+
+    /// Puts the same children in a new order.
+    func reorder(_ ordered: [RDGNode]) {
+        guard ordered.count == children.count else { return }
+        children = ordered
+    }
+
+    /// True when `other` is this node or somewhere beneath it.
+    public func contains(_ other: RDGNode) -> Bool {
+        var node: RDGNode? = other
+        while let current = node {
+            if current === self { return true }
+            node = current.parent
+        }
+        return false
+    }
+
     /// What to show in the tree.
     public var title: String {
         if let displayName, !displayName.isEmpty { return displayName }

@@ -86,6 +86,15 @@ ${updater_keys}
             <array><string>com.microsoft.rdcman.rdg</string></array>
         </dict>
     </array>
+    <key>UTExportedTypeDeclarations</key>
+    <array>
+        <dict>
+            <key>UTTypeIdentifier</key><string>io.github.superfastmart.ergordp.node</string>
+            <key>UTTypeDescription</key><string>ErgoRDP group or server</string>
+            <key>UTTypeConformsTo</key>
+            <array><string>public.data</string></array>
+        </dict>
+    </array>
     <key>UTImportedTypeDeclarations</key>
     <array>
         <dict>
