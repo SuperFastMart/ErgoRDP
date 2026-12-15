@@ -1264,18 +1264,21 @@ private let windowsAppSchema = [
         ]
         let refused = ConnectionDiagnosis.reason(errorName: "ERRCONNECT_TLS_CONNECT_FAILED", lines: hungUp)
         #expect(refused?.hasPrefix("The server hung up while the encrypted connection was being set up. Older Windows servers") == true)
-        #expect(refused?.contains("“Allow older encryption”") == true)
+        #expect(refused?.contains("unless you allow it for the server") == true)
+        #expect(ConnectionDiagnosis.hungUpDuringEncryption(errorName: "ERRCONNECT_TLS_CONNECT_FAILED", lines: hungUp))
+        #expect(!ConnectionDiagnosis.hungUpDuringEncryption(errorName: "ERRCONNECT_CONNECT_FAILED", lines: hungUp))
 
         let withGateway = ConnectionDiagnosis.reason(errorName: "ERRCONNECT_TLS_CONNECT_FAILED", lines: hungUp, gatewayHost: "gw.example.com")
         #expect(withGateway?.hasPrefix("The server, or its gateway, hung up") == true)
 
         let allowed = ConnectionDiagnosis.reason(errorName: "ERRCONNECT_TLS_CONNECT_FAILED", lines: hungUp, olderEncryptionAllowed: true)
         #expect(allowed?.contains("even with older encryption allowed") == true)
-        #expect(allowed?.contains("Settings") == false)
+        #expect(allowed?.contains("Connect again") == false)
 
         let objected = hungUp + [line("bio_err_print", "[BIO_do_handshake] error:0A000102:SSL routines::unsupported protocol [47]")]
         #expect(ConnectionDiagnosis.reason(errorName: "ERRCONNECT_TLS_CONNECT_FAILED", lines: objected)
             == "The encrypted connection could not be set up. OpenSSL reported: error:0A000102:SSL routines::unsupported protocol")
+        #expect(!ConnectionDiagnosis.hungUpDuringEncryption(errorName: "ERRCONNECT_TLS_CONNECT_FAILED", lines: objected))
         #expect(ConnectionDiagnosis.reason(errorName: "ERRCONNECT_TLS_CONNECT_FAILED", lines: []) == nil)
     }
 

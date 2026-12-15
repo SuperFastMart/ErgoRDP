@@ -290,7 +290,8 @@ struct GeneralSettings: View {
     @AppStorage("fileClipboard") private var fileClipboard = false
     @AppStorage("askNewCertificates") private var askNewCertificates = false
     @AppStorage("connectionDetails") private var connectionDetails = true
-    @AppStorage("olderEncryption") private var olderEncryption = false
+    /// Servers allowed older encryption, one address per line (see AppState.offerOlderEncryption).
+    @AppStorage("olderEncryptionServers") private var olderEncryptionServers = ""
 
     var body: some View {
         Form {
@@ -327,10 +328,19 @@ struct GeneralSettings: View {
                 Text("ErgoRDP always asks if a server’s certificate changes.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
-                Toggle("Allow older encryption", isOn: $olderEncryption)
-                Text("Some older Windows servers still sign their certificate with SHA-1, and hang up on a connection that will not accept it. Turn this on to connect to them. TLS 1.2 or later is required either way.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+                HStack(alignment: .firstTextBaseline) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Older encryption")
+                        Text(olderEncryptionServers.isEmpty
+                            ? "ErgoRDP asks before connecting to a server that needs it. None is allowed yet."
+                            : "Always allowed for: " + olderEncryptionServers.split(separator: "\n").joined(separator: ", "))
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Forget") { olderEncryptionServers = "" }
+                        .disabled(olderEncryptionServers.isEmpty)
+                }
             }
             Section("Display") {
                 Toggle("Use the full resolution of Retina displays", isOn: $fullResolution)
