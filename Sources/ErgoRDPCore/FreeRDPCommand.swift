@@ -27,10 +27,16 @@ public struct LaunchOptions: Equatable {
     public var askAboutNewCertificates: Bool
     /// Off to keep the clipboard out of sessions altogether, whatever the connection file says.
     public var shareClipboard: Bool
+    /// Accept the weaker signatures older Windows servers still use, SHA-1 above all. Such a
+    /// server hangs up on a connection that will not accept them. TLS 1.2 or later is required
+    /// either way.
+    public var allowOlderEncryption: Bool
 
     public init(defaultWidth: Int = 1600, defaultHeight: Int = 900, embeddedSize: EmbeddedSize? = nil,
-                keyboardLayout: UInt32? = nil, askAboutNewCertificates: Bool = false, shareClipboard: Bool = true) {
+                keyboardLayout: UInt32? = nil, askAboutNewCertificates: Bool = false, shareClipboard: Bool = true,
+                allowOlderEncryption: Bool = false) {
         self.shareClipboard = shareClipboard
+        self.allowOlderEncryption = allowOlderEncryption
         self.defaultWidth = defaultWidth
         self.defaultHeight = defaultHeight
         self.embeddedSize = embeddedSize
@@ -71,6 +77,10 @@ public enum FreeRDPCommand {
         if !options.askAboutNewCertificates {
             // Remember a server's certificate the first time; ask if it later changes.
             args.append("/cert:tofu")
+        }
+        if options.allowOlderEncryption {
+            // OpenSSL's security level 0: SHA-1 signatures and short keys are accepted again.
+            args.append("/tls:seclevel:0")
         }
         if options.embeddedSize == nil {
             // FreeRDP's own app: ErgoRDP reports progress and errors itself.

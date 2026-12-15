@@ -22,6 +22,8 @@ struct SessionInfo {
     var engineLines: [ConnectionDiagnosis.Line] = []
     /// The gateway this attempt may go through, so a failure to reach it can be named as such.
     var gatewayHost: String?
+    /// Whether this attempt accepted older encryption, so a failure is not blamed on refusing it.
+    var olderEncryptionAllowed = false
     var authFailure: String?
     var lastError: String?
     /// Set when the user asked for the disconnect, so it is not reported as a failure.
@@ -883,7 +885,8 @@ final class AppState: ObservableObject {
             embeddedSize: size,
             keyboardLayout: KeyboardLayout.current,
             askAboutNewCertificates: defaults.bool(forKey: "askNewCertificates"),
-            shareClipboard: defaults.object(forKey: "shareClipboard") == nil || defaults.bool(forKey: "shareClipboard")
+            shareClipboard: defaults.object(forKey: "shareClipboard") == nil || defaults.bool(forKey: "shareClipboard"),
+            allowOlderEncryption: defaults.bool(forKey: "olderEncryption")
         )
         var arguments = FreeRDPCommand.arguments(for: server, logon: logon, password: password, options: options)
         arguments.append("/timeout:\(Self.connectTimeout)")
@@ -921,6 +924,7 @@ final class AppState: ObservableObject {
         var info = SessionInfo(title: server.title, accountKey: logon?.accountKey, state: .connecting, pid: token)
         info.log = ["embedded: " + FreeRDPCommand.redacted(arguments).joined(separator: " ")]
         if let gateway = server.effective(\.gateway)?.value, gateway.enabled { info.gatewayHost = gateway.hostName }
+        info.olderEncryptionAllowed = options.allowOlderEncryption
         sessions[id] = info
         embedded[id] = (remote, view)
         trace(id)
@@ -976,7 +980,9 @@ final class AppState: ObservableObject {
             if let key = info.accountKey { gate.refuse(account: key) }
         } else if errorName == "ERRCONNECT_SECURITY_NEGO_CONNECT_FAILED" {
             info.lastError = "This server did not offer Network Level Authentication (NLA). ErgoRDP only signs in with NLA: without it, the password would be handed to whatever answers at the server’s address."
-        } else if let reason = ConnectionDiagnosis.reason(errorName: errorName, lines: info.engineLines, gatewayHost: info.gatewayHost) {
+        } else if let reason = ConnectionDiagnosis.reason(
+            errorName: errorName, lines: info.engineLines, gatewayHost: info.gatewayHost,
+            olderEncryptionAllowed: info.olderEncryptionAllowed) {
             // Which machine could not be reached and why, instead of FreeRDP's "The connection failed."
             info.lastError = reason
         } else if !errorText.isEmpty {

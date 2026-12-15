@@ -290,6 +290,7 @@ struct GeneralSettings: View {
     @AppStorage("fileClipboard") private var fileClipboard = false
     @AppStorage("askNewCertificates") private var askNewCertificates = false
     @AppStorage("connectionDetails") private var connectionDetails = true
+    @AppStorage("olderEncryption") private var olderEncryption = false
 
     var body: some View {
         Form {
@@ -324,6 +325,10 @@ struct GeneralSettings: View {
             Section("Security") {
                 Toggle("Ask before trusting a server’s certificate the first time", isOn: $askNewCertificates)
                 Text("ErgoRDP always asks if a server’s certificate changes.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                Toggle("Allow older encryption", isOn: $olderEncryption)
+                Text("Some older Windows servers still sign their certificate with SHA-1, and hang up on a connection that will not accept it. Turn this on to connect to them. TLS 1.2 or later is required either way.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
