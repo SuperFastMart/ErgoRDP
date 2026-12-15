@@ -93,6 +93,15 @@ public enum ConnectionDiagnosis {
         return sentences.joined(separator: " ")
     }
 
+    /// True when the other end hung up while the encrypted connection (TLS) was being set up,
+    /// without OpenSSL finding anything wrong itself. That is what an older Windows server does
+    /// when its certificate is signed with SHA-1 and the connection does not offer to accept it.
+    public static func hungUpDuringEncryption(errorName: String, lines: [Line]) -> Bool {
+        errorName == "ERRCONNECT_TLS_CONNECT_FAILED"
+            && lines.contains { $0.function == "freerdp_tls_handshake" }
+            && !lines.contains { $0.function == "bio_err_print" }
+    }
+
     /// Why the encrypted connection (TLS) could not be set up.
     private static func encryptionReason(lines: [Line], hasGateway: Bool, olderEncryptionAllowed: Bool) -> String? {
         guard lines.contains(where: { $0.function == "freerdp_tls_handshake" }) else { return nil }
@@ -108,7 +117,7 @@ public enum ConnectionDiagnosis {
         if olderEncryptionAllowed {
             return "\(who) hung up while the encrypted connection was being set up, even with older encryption allowed. It may only offer encryption that is no longer safe to use at all."
         }
-        return "\(who) hung up while the encrypted connection was being set up. Older Windows servers do this when their certificate is signed with SHA-1, which ErgoRDP does not accept unless “Allow older encryption” is turned on in Settings ▸ General ▸ Security."
+        return "\(who) hung up while the encrypted connection was being set up. Older Windows servers do this when their certificate is signed with SHA-1, which ErgoRDP does not accept unless you allow it for the server. Connect again to be asked."
     }
 
     private enum Cause {

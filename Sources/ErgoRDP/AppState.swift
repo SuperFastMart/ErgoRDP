@@ -116,6 +116,11 @@ final class AppState: ObservableObject {
     /// Passwords the user chose not to save; kept until the app quits.
     private let unsavedPasswords = MemoryPasswordStore()
     private let keychain = KeychainStore()
+    /// Servers allowed older encryption for their next attempt only ("Connect Once").
+    private var olderEncryptionOnce: Set<UUID> = []
+    /// Servers waiting to be asked about, and whether one is being asked about now.
+    private var encryptionQuestions: [UUID] = []
+    private var askingAboutEncryption = false
     /// Passwords already read from the Keychain since launch, so macOS is asked at most once per account.
     private let readPasswords = MemoryPasswordStore()
 
@@ -886,7 +891,9 @@ final class AppState: ObservableObject {
             keyboardLayout: KeyboardLayout.current,
             askAboutNewCertificates: defaults.bool(forKey: "askNewCertificates"),
             shareClipboard: defaults.object(forKey: "shareClipboard") == nil || defaults.bool(forKey: "shareClipboard"),
-            allowOlderEncryption: defaults.bool(forKey: "olderEncryption")
+            // Only for a server the user has said may use it: see offerOlderEncryption.
+            allowOlderEncryption: olderEncryptionOnce.remove(id) != nil
+                || olderEncryptionServers.contains(Self.encryptionKey(for: server))
         )
         var arguments = FreeRDPCommand.arguments(for: server, logon: logon, password: password, options: options)
         arguments.append("/timeout:\(Self.connectTimeout)")
@@ -988,11 +995,69 @@ final class AppState: ObservableObject {
         } else if !errorText.isEmpty {
             info.lastError = errorText
         }
+        let needsOlderEncryption = !info.olderEncryptionAllowed && !info.disconnectRequested
+            && ConnectionDiagnosis.hungUpDuringEncryption(errorName: errorName, lines: info.engineLines)
         sessions[id] = info
         finished(id, pid: token, exitCode: errorName.isEmpty ? 0 : 255)
+        if needsOlderEncryption {
+            // After this session has been put away, and outside FreeRDP's callback.
+            DispatchQueue.main.async { [weak self] in self?.offerOlderEncryption(id) }
+        }
         if embedded.isEmpty {
             clipboardTimer?.invalidate()
             clipboardTimer = nil
+        }
+    }
+
+    // MARK: - Older encryption
+
+    /// Servers the user has said may always use older encryption, by address. Kept in the
+    /// settings as one address per line.
+    private var olderEncryptionServers: Set<String> {
+        get { Set((UserDefaults.standard.string(forKey: "olderEncryptionServers") ?? "").split(separator: "\n").map(String.init)) }
+        set { UserDefaults.standard.set(newValue.sorted().joined(separator: "\n"), forKey: "olderEncryptionServers") }
+    }
+
+    private static func encryptionKey(for server: RDGNode) -> String {
+        let port = server.effective(\.connection)?.value.port ?? 3389
+        return port == 3389 ? server.name.lowercased() : "\(server.name.lowercased()):\(port)"
+    }
+
+    /// A server hung up while the encrypted connection was being set up, which is what an older
+    /// Windows server does when its certificate is signed with SHA-1. Asks whether to connect
+    /// accepting that, the way a certificate is asked about, and connects again if so.
+    private func offerOlderEncryption(_ id: UUID) {
+        // Several servers can fail at once (Connect All): ask about one at a time.
+        encryptionQuestions.append(id)
+        guard !askingAboutEncryption else { return }
+        askingAboutEncryption = true
+        defer { askingAboutEncryption = false }
+        while !encryptionQuestions.isEmpty {
+            let next = encryptionQuestions.removeFirst()
+            guard let server = nodesByID[next], sessions[next]?.isLive != true else { continue }
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Connect to \(server.titleAndAddress) with older encryption?"
+            alert.informativeText = """
+                The server hung up while the encrypted connection was being set up. Older Windows servers do this \
+                when their certificate is signed with SHA-1, an older method that ErgoRDP does not accept unless \
+                you allow it.
+
+                If you expect that of this server, you can connect anyway. The connection is still encrypted \
+                (TLS 1.2 or later), and ErgoRDP still remembers the server’s certificate and asks if it changes.
+                """
+            alert.addButton(withTitle: "Cancel")
+            alert.addButton(withTitle: "Always Allow for This Server")
+            alert.addButton(withTitle: "Connect Once")
+            switch alert.runModal() {
+            case .alertSecondButtonReturn:
+                olderEncryptionServers.insert(Self.encryptionKey(for: server))
+            case .alertThirdButtonReturn:
+                olderEncryptionOnce.insert(next)
+            default:
+                continue
+            }
+            connect(server)
         }
     }
 
