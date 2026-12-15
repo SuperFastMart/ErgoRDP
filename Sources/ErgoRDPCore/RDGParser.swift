@@ -133,7 +133,8 @@ public enum RDGParser {
             node.gateway = GatewaySettings(
                 enabled: gateway.bool("enabled") ?? false,
                 hostName: gateway.text("hostName") ?? "",
-                logon: logonSource(from: gateway)
+                logon: logonSource(from: gateway),
+                bypassLocal: gateway.bool("localBypass") ?? false
             )
         }
         if let desktop = element.ownSettings("remoteDesktop") {

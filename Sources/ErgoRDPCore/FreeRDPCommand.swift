@@ -118,6 +118,10 @@ public enum FreeRDPCommand {
                     if !user.isEmpty, !user.contains(",") { parts.append("u:" + user) }
                     if !domain.isEmpty, !domain.contains(",") { parts.append("d:" + domain) }
                 }
+                // "Bypass for local addresses": FreeRDP tries the server directly first and
+                // falls back to the gateway. Without this it only ever goes through the gateway,
+                // and fails where the gateway cannot be reached but the server can.
+                if gateway.bypassLocal { parts.append("usage-method:detect") }
                 args.append("/gateway:" + parts.joined(separator: ","))
             }
         }
