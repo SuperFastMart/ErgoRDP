@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- For the Mac App Store build (see scripts/build-app.sh). The store only takes sandboxed
+         apps: the app then sees its own container and nothing else, apart from what is allowed
+         below. -->
+    <key>com.apple.security.app-sandbox</key>
+    <true/>
+    <!-- Outgoing connections: to the Windows machines and gateways the user adds. -->
+    <key>com.apple.security.network.client</key>
+    <true/>
+    <!-- Files the user picks in an open or save panel: connection files to import and export. -->
+    <key>com.apple.security.files.user-selected.read-write</key>
+    <true/>
+</dict>
+</plist>

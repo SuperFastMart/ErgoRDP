@@ -87,6 +87,56 @@ membership: sign with the Developer ID certificate and notarise the disk image
 in `release.sh`. Switching certificates changes the app's signature, so
 existing users would be asked for each saved password once more.
 
+## The Mac App Store build
+
+The same source builds a second version of the app for the Mac App Store. It
+differs from the download in three ways, all of them things the store insists
+on:
+
+- It is sandboxed (`Resources/ErgoRDP-AppStore.entitlements`): it can make
+  outgoing connections and open or save the files the user picks, and nothing
+  else outside its own container.
+- It has no updater. Sparkle, **Check for Updates…** and the Updates settings
+  are compiled out (`APP_STORE` in the source, set by `Package.swift`), and
+  `build-app.sh` stops if any trace of them is left in the app.
+- It carries Apple's privacy manifest (`Resources/PrivacyInfo.xcprivacy`).
+
+To try it on this Mac, with no Apple account needed:
+
+```sh
+./scripts/build-app.sh 1.2.0 --app-store
+open build/app-store/ErgoRDP.app
+```
+
+Because it is sandboxed it keeps its files and settings in
+`~/Library/Containers/<bundle id>/`, apart from the download's, and starts
+with an empty list. Set `ERGORDP_BUNDLE_ID` to a throwaway name while testing
+to keep it away from the real app's saved passwords.
+
+To package it for Apple, a paid Apple Developer Program membership is needed,
+and from it:
+
+| What | Where it goes |
+| --- | --- |
+| An **Apple Distribution** certificate | The login keychain |
+| A **Mac Installer Distribution** certificate (it appears as "3rd Party Mac Developer Installer") | The login keychain |
+| A **Mac App Store** provisioning profile for the app's bundle identifier | `~/Library/Application Support/ErgoRDP/Signing/ErgoRDP-AppStore.provisionprofile` |
+
+```sh
+./scripts/app-store.sh 1.2.0
+```
+
+This runs the tests, builds the store version, signs it for Apple and leaves
+`build/app-store/ErgoRDP-1.2.0.pkg`. Nothing is uploaded: send the package to
+App Store Connect with Transporter or Xcode. The version must be higher than
+any already uploaded.
+
+`app-store.sh` has not yet been run against a real Apple account, so expect
+to adjust it on the first upload. The app's Info.plist does not say whether
+it uses encryption that needs export paperwork
+(`ITSAppUsesNonExemptEncryption`); App Store Connect asks at each upload
+instead, until that has been settled.
+
 ## Updating FreeRDP or OpenSSL
 
 Change the version and checksum at the top of `scripts/build-deps.sh` and build

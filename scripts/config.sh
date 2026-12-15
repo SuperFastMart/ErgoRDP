@@ -23,3 +23,10 @@ update_private_key="$signing_dir/sparkle-ed25519-private-key"
 # Where build-app.sh puts the app. Set ERGORDP_BUILD_DIR to build somewhere else, for example
 # while a copy from ./build is open: rebuilding in place would pull it out from under itself.
 build_dir="${ERGORDP_BUILD_DIR:-build}"
+
+# For the Mac App Store build (scripts/app-store.sh; see RELEASING.md). The provisioning profile
+# is downloaded from the Apple developer account and names the team and the app; the two
+# certificates are found in the keychain by these names.
+app_store_profile="${ERGORDP_APP_STORE_PROFILE:-$signing_dir/ErgoRDP-AppStore.provisionprofile}"
+app_store_app_identity="${ERGORDP_APP_STORE_IDENTITY:-Apple Distribution}"
+app_store_installer_identity="${ERGORDP_APP_STORE_INSTALLER_IDENTITY:-3rd Party Mac Developer Installer}"

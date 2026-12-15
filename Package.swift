@@ -28,6 +28,13 @@ if bundled {
     engine += ["VideoToolbox", "CoreMedia", "CoreVideo", "UniformTypeIdentifiers", "AVFoundation", "AVFAudio", "AudioToolbox", "CoreAudio", "AppKit", "Security", "SystemConfiguration", "IOKit", "Carbon", "PCSC"].map { .linkedFramework($0) }
 }
 
+// The Mac App Store build (scripts/build-app.sh --app-store sets ERGORDP_APP_STORE) leaves the
+// updater out: the store delivers updates itself and allows no other way. The source sees it as
+// the APP_STORE compilation condition. Sparkle stays in the package's dependencies either way,
+// so Package.resolved reads the same for both builds; only the app target stops using it.
+let appStore = !(ProcessInfo.processInfo.environment["ERGORDP_APP_STORE"] ?? "").isEmpty
+let updater: [Target.Dependency] = appStore ? [] : [.product(name: "Sparkle", package: "Sparkle")]
+
 let package = Package(
     name: "ErgoRDP",
     platforms: [.macOS(.v14)],
@@ -51,9 +58,10 @@ let package = Package(
         // The macOS app.
         .executableTarget(
             name: "ErgoRDP",
-            dependencies: ["ErgoRDPCore", "ErgoRDPSession", .product(name: "Sparkle", package: "Sparkle")],
+            dependencies: ["ErgoRDPCore", "ErgoRDPSession"] + updater,
+            swiftSettings: appStore ? [.define("APP_STORE")] : [],
             // Inside the app bundle, Sparkle sits in Contents/Frameworks.
-            linkerSettings: [.unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"])]
+            linkerSettings: appStore ? [] : [.unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"])]
         ),
         // Developer tool: prints how a .rdg file is interpreted (never prints passwords).
         .executableTarget(name: "ergordp-inspect", dependencies: ["ErgoRDPCore", "ErgoRDPSession"]),

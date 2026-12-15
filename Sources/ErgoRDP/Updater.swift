@@ -1,3 +1,6 @@
+// The Mac App Store build has no updater: the store delivers updates itself and allows no other
+// way, so none of this is compiled into it (see Package.swift).
+#if !APP_STORE
 import Combine
 import Foundation
 import Sparkle
@@ -46,3 +49,4 @@ final class Updater: ObservableObject {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "development build"
     }
 }
+#endif

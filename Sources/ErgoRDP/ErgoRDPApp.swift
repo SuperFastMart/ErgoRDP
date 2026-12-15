@@ -16,7 +16,9 @@ extension UTType {
 struct ErgoRDPApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @StateObject private var state = AppState.shared
+    #if !APP_STORE
     @StateObject private var updater = Updater.shared
+    #endif
 
     var body: some Scene {
         Window("ErgoRDP", id: "main") {
@@ -26,10 +28,12 @@ struct ErgoRDPApp: App {
         }
         .defaultSize(width: 980, height: 640)
         .commands {
+            #if !APP_STORE
             CommandGroup(after: .appInfo) {
                 Button("Check for Updates…") { updater.checkForUpdates() }
                     .disabled(!updater.canCheck)
             }
+            #endif
             CommandGroup(replacing: .newItem) {
                 Button("New Server…") { state.requestNewServer() }
                     .keyboardShortcut("n")

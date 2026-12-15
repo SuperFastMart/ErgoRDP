@@ -284,7 +284,9 @@ struct SetPasswordSheet: View {
 
 struct GeneralSettings: View {
     @EnvironmentObject private var state: AppState
+    #if !APP_STORE
     @ObservedObject private var updater = Updater.shared
+    #endif
     @AppStorage("fullResolution") private var fullResolution = true
     @AppStorage("shareClipboard") private var shareClipboard = true
     @AppStorage("fileClipboard") private var fileClipboard = false
@@ -292,6 +294,7 @@ struct GeneralSettings: View {
 
     var body: some View {
         Form {
+            #if !APP_STORE
             Section("Updates") {
                 if updater.isAvailable {
                     Toggle("Check for updates automatically", isOn: Binding(
@@ -312,6 +315,7 @@ struct GeneralSettings: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            #endif
             Section("Clipboard") {
                 Toggle("Share the clipboard with sessions", isOn: $shareClipboard)
                 Toggle("Copy and paste files as well as text", isOn: $fileClipboard)
