@@ -37,7 +37,12 @@ public enum ConnectionDiagnosis {
     ///   - errorName: FreeRDP's identifier for how the session ended.
     ///   - lines: what FreeRDP logged while connecting, in order.
     ///   - gatewayHost: the server's gateway, so the sentence can say when that is what failed.
-    public static func reason(errorName: String, lines: [Line], gatewayHost: String? = nil) -> String? {
+    ///   - olderEncryptionAllowed: whether the session was started accepting older encryption.
+    public static func reason(errorName: String, lines: [Line], gatewayHost: String? = nil,
+                              olderEncryptionAllowed: Bool = false) -> String? {
+        if errorName == "ERRCONNECT_TLS_CONNECT_FAILED" {
+            return encryptionReason(lines: lines, hasGateway: gatewayHost != nil, olderEncryptionAllowed: olderEncryptionAllowed)
+        }
         guard errorName == "ERRCONNECT_CONNECT_FAILED" || errorName == "ERRCONNECT_DNS_NAME_NOT_FOUND" else { return nil }
 
         // FreeRDP reports each address it gave up on with a "ConnectLayer" line, after any line
@@ -86,6 +91,24 @@ public enum ConnectionDiagnosis {
             }
         }
         return sentences.joined(separator: " ")
+    }
+
+    /// Why the encrypted connection (TLS) could not be set up.
+    private static func encryptionReason(lines: [Line], hasGateway: Bool, olderEncryptionAllowed: Bool) -> String? {
+        guard lines.contains(where: { $0.function == "freerdp_tls_handshake" }) else { return nil }
+        // When OpenSSL itself objected, FreeRDP logs its words: "[BIO_do_handshake] error:… [n]".
+        if let detail = lines.first(where: { $0.function == "bio_err_print" })?.text {
+            var words = detail.replacingOccurrences(of: "[BIO_do_handshake] ", with: "")
+            if let count = words.range(of: " [", options: .backwards) { words = String(words[..<count.lowerBound]) }
+            return "The encrypted connection could not be set up. OpenSSL reported: \(words.trimmingCharacters(in: .whitespacesAndNewlines))"
+        }
+        // Otherwise the other end simply hung up, which is what an older Windows server does
+        // when its certificate is signed with SHA-1 and the connection will not accept that.
+        let who = hasGateway ? "The server, or its gateway," : "The server"
+        if olderEncryptionAllowed {
+            return "\(who) hung up while the encrypted connection was being set up, even with older encryption allowed. It may only offer encryption that is no longer safe to use at all."
+        }
+        return "\(who) hung up while the encrypted connection was being set up. Older Windows servers do this when their certificate is signed with SHA-1, which ErgoRDP does not accept unless “Allow older encryption” is turned on in Settings ▸ General ▸ Security."
     }
 
     private enum Cause {

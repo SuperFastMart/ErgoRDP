@@ -378,6 +378,14 @@ private func server(_ file: RDGNode, _ address: String) throws -> RDGNode {
         #expect(!asking.contains { $0.hasPrefix("/cert") })
     }
 
+    @Test func olderEncryptionIsOnlyAllowedWhenAskedFor() {
+        let node = RDGNode(kind: .server, name: "host")
+        #expect(!FreeRDPCommand.arguments(for: node, logon: nil, password: nil).contains { $0.hasPrefix("/tls") })
+        let allowing = FreeRDPCommand.arguments(for: node, logon: nil, password: nil, options: LaunchOptions(allowOlderEncryption: true))
+        #expect(allowing.contains("/tls:seclevel:0"))
+        #expect(allowing.first == "/sec:nla")
+    }
+
     @Test func gatewayHostWithCommaIsDropped() {
         let node = RDGNode(kind: .server, name: "host")
         node.gateway = GatewaySettings(enabled: true, hostName: "gw.example.com,p:leak")
@@ -1245,6 +1253,30 @@ private let windowsAppSchema = [
         let reason = ConnectionDiagnosis.reason(errorName: "ERRCONNECT_CONNECT_FAILED", lines: lines, gatewayHost: "gw.example.com")
         #expect(reason?.contains("app01 could not be reached on port 3389: this Mac has no way to get there (no route to host).") == true)
         #expect(reason?.contains("The gateway gw.example.com did not answer on port 443 within 10 seconds.") == true)
+    }
+
+    @Test func explainsAServerThatHangsUpDuringTheEncryptionHandshake() {
+        // What FreeRDP logs when a server with a SHA-1 certificate drops the connection.
+        let hungUp = [
+            line("nego_tcp_connect", "Detecting if host can be reached locally. - This might take some time."),
+            line("freerdp_tls_handshake", "BIO_do_handshake failed"),
+            line("transport_default_connect_tls", "ERRCONNECT_TLS_CONNECT_FAILED [0x00020008]"),
+        ]
+        let refused = ConnectionDiagnosis.reason(errorName: "ERRCONNECT_TLS_CONNECT_FAILED", lines: hungUp)
+        #expect(refused?.hasPrefix("The server hung up while the encrypted connection was being set up. Older Windows servers") == true)
+        #expect(refused?.contains("“Allow older encryption”") == true)
+
+        let withGateway = ConnectionDiagnosis.reason(errorName: "ERRCONNECT_TLS_CONNECT_FAILED", lines: hungUp, gatewayHost: "gw.example.com")
+        #expect(withGateway?.hasPrefix("The server, or its gateway, hung up") == true)
+
+        let allowed = ConnectionDiagnosis.reason(errorName: "ERRCONNECT_TLS_CONNECT_FAILED", lines: hungUp, olderEncryptionAllowed: true)
+        #expect(allowed?.contains("even with older encryption allowed") == true)
+        #expect(allowed?.contains("Settings") == false)
+
+        let objected = hungUp + [line("bio_err_print", "[BIO_do_handshake] error:0A000102:SSL routines::unsupported protocol [47]")]
+        #expect(ConnectionDiagnosis.reason(errorName: "ERRCONNECT_TLS_CONNECT_FAILED", lines: objected)
+            == "The encrypted connection could not be set up. OpenSSL reported: error:0A000102:SSL routines::unsupported protocol")
+        #expect(ConnectionDiagnosis.reason(errorName: "ERRCONNECT_TLS_CONNECT_FAILED", lines: []) == nil)
     }
 
     @Test func saysNothingForOtherEndingsOrAnEmptyLog() {
