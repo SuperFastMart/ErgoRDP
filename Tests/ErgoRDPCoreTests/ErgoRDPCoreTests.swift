@@ -1191,3 +1191,77 @@ private let windowsAppSchema = [
         #expect(try other.add(loose, keepingGroups: true).allSatisfy { $0.kind == .server })
     }
 }
+
+@Suite struct ConnectionDiagnosisTests {
+    private func line(_ function: String, _ text: String) -> ConnectionDiagnosis.Line {
+        ConnectionDiagnosis.Line(function: function, text: text)
+    }
+
+    // The lines below are what FreeRDP 3.34 logs for each kind of failure.
+
+    @Test func saysWhenTheGatewayRefused() {
+        let lines = [
+            line("nego_enable_aad", "This build does not support AAD security, disabling."),
+            line("freerdp_tcp_connect_timeout", "connect to 10.44.26.20:443 failed with error: Connection refused [61]"),
+            line("get_next_addrinfo", "ERRCONNECT_CONNECT_FAILED [0x00020006]"),
+            line("freerdp_tcp_default_connect", "Couldn't get socket ip address"),
+            line("transport_connect_layer", "ConnectLayer 10.44.26.20:443 [10000ms] failed"),
+            line("nego_connect", "Failed to connect"),
+        ]
+        let reason = ConnectionDiagnosis.reason(errorName: "ERRCONNECT_CONNECT_FAILED", lines: lines, gatewayHost: "10.44.26.20")
+        #expect(reason?.hasPrefix("The gateway 10.44.26.20 could not be reached on port 443: the connection was refused") == true)
+    }
+
+    @Test func saysWhenNothingAnswered() {
+        let lines = [
+            line("freerdp_tcp_default_connect", "Couldn't get socket ip address"),
+            line("transport_connect_layer", "ConnectLayer gw.example.com:443 [10000ms] failed"),
+        ]
+        let gateway = ConnectionDiagnosis.reason(errorName: "ERRCONNECT_CONNECT_FAILED", lines: lines, gatewayHost: "GW.example.com")
+        #expect(gateway?.hasPrefix("The gateway gw.example.com did not answer on port 443 within 10 seconds.") == true)
+        let server = ConnectionDiagnosis.reason(errorName: "ERRCONNECT_CONNECT_FAILED", lines: lines)
+        #expect(server?.hasPrefix("gw.example.com did not answer on port 443 within 10 seconds.") == true)
+    }
+
+    @Test func saysWhenANameIsNotFound() {
+        let lines = [
+            line("freerdp_tcp_resolve_host", "getaddrinfo(app01.corp) failed with nodename nor servname provided, or not known"),
+            line("freerdp_tcp_is_hostname_resolvable", "ERRCONNECT_DNS_NAME_NOT_FOUND [0x00020005]"),
+            line("freerdp_tcp_resolve_host", "getaddrinfo(app01.corp) failed with nodename nor servname provided, or not known"),
+            line("freerdp_tcp_default_connect", "Couldn't get socket ip address"),
+            line("transport_connect_layer", "ConnectLayer app01.corp:3389 [15000ms] failed"),
+        ]
+        let reason = ConnectionDiagnosis.reason(errorName: "ERRCONNECT_DNS_NAME_NOT_FOUND", lines: lines)
+        #expect(reason?.hasPrefix("The name app01.corp could not be found.") == true)
+    }
+
+    @Test func namesBothTheServerAndTheGatewayWhenBothWereTried() {
+        let lines = [
+            line("nego_tcp_connect", "Detecting if host can be reached locally. - This might take some time."),
+            line("freerdp_tcp_connect_timeout", "connect to 10.1.2.3:3389 failed with error: No route to host [65]"),
+            line("transport_connect_layer", "ConnectLayer app01:3389 [10000ms] failed"),
+            line("transport_connect_layer", "ConnectLayer gw.example.com:443 [10000ms] failed"),
+        ]
+        let reason = ConnectionDiagnosis.reason(errorName: "ERRCONNECT_CONNECT_FAILED", lines: lines, gatewayHost: "gw.example.com")
+        #expect(reason?.contains("app01 could not be reached on port 3389: this Mac has no way to get there (no route to host).") == true)
+        #expect(reason?.contains("The gateway gw.example.com did not answer on port 443 within 10 seconds.") == true)
+    }
+
+    @Test func saysNothingForOtherEndingsOrAnEmptyLog() {
+        let refused = [
+            line("freerdp_tcp_connect_timeout", "connect to 10.0.0.1:3389 failed with error: Connection refused [61]"),
+            line("transport_connect_layer", "ConnectLayer 10.0.0.1:3389 [10000ms] failed"),
+        ]
+        #expect(ConnectionDiagnosis.reason(errorName: "ERRCONNECT_LOGON_FAILURE", lines: refused) == nil)
+        #expect(ConnectionDiagnosis.reason(errorName: "ERRCONNECT_CONNECT_CANCELLED", lines: refused) == nil)
+        #expect(ConnectionDiagnosis.reason(errorName: "ERRCONNECT_CONNECT_FAILED", lines: []) == nil)
+        #expect(ConnectionDiagnosis.reason(errorName: "ERRCONNECT_CONNECT_FAILED", lines: [line("nego_connect", "Failed to connect")]) == nil)
+    }
+
+    @Test func leavesOutLinesThatAreWrittenEveryTimeAndHidesThePassword() {
+        #expect(!ConnectionDiagnosis.isWorthShowing(line("log_build_warn", "*")))
+        #expect(ConnectionDiagnosis.isWorthShowing(line("nego_connect", "Failed to connect")))
+        let text = ConnectionDiagnosis.logText(level: "error", line("somewhere", "tried hunter2 and failed"), hiding: "hunter2")
+        #expect(text == "error: [somewhere] tried ******** and failed")
+    }
+}

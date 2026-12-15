@@ -33,6 +33,13 @@ typedef enum {
     ErgoRDPPointerImage = 2,
 } ErgoRDPPointerKind;
 
+/// How serious a line of FreeRDP's log is.
+typedef enum {
+    ErgoRDPLogInfo = 2,
+    ErgoRDPLogWarning = 3,
+    ErgoRDPLogError = 4,
+} ErgoRDPLogLevel;
+
 /// All callbacks arrive on the session's own thread, never the main thread.
 typedef struct {
     void* user;
@@ -56,6 +63,10 @@ typedef struct {
     /// The remote clipboard now holds files. To make them pasteable on the Mac, call
     /// ergordp_session_take_remote_files on the main thread. May be NULL.
     void (*remoteFiles)(void* user);
+    /// FreeRDP logged this while connecting or running the session: `function` is the part of
+    /// FreeRDP that said it, `text` what it said. Only what the session's own thread logs is
+    /// passed on, which covers connecting, signing in and the session ending. May be NULL.
+    void (*log)(void* user, ErgoRDPLogLevel level, const char* function, const char* text);
     /// Always the last callback. `errorName` is FreeRDP's identifier (for example
     /// "ERRCONNECT_LOGON_FAILURE"), empty when nothing went wrong.
     void (*ended)(void* user, bool wasConnected, const char* errorName, const char* errorText);

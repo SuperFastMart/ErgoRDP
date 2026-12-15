@@ -43,6 +43,11 @@ public enum RemotePointer {
     case image(pixels: Data, width: Int, height: Int, hotX: Int, hotY: Int)
 }
 
+/// How serious a line of the connection engine's log is.
+public enum SessionLogLevel: Int32 {
+    case info = 2, warning = 3, error = 4
+}
+
 /// One remote desktop connection running inside this process.
 ///
 /// Create it, set the handlers, then call `start`. Use it from the main thread. The `on…`
@@ -58,6 +63,9 @@ public final class RemoteSession {
     public var onRemoteClipboard: ((String) -> Void)?
     /// The remote clipboard now holds files. Call `takeRemoteFiles()` to make them pasteable here.
     public var onRemoteFiles: (() -> Void)?
+    /// FreeRDP logged something about this session while connecting, signing in or ending:
+    /// how serious it is, the part of FreeRDP that said it, and what it said.
+    public var onLog: ((SessionLogLevel, String, String) -> Void)?
     /// Always the last call: whether the session had connected, and FreeRDP's error identifier
     /// (empty if none) and description.
     public var onEnded: ((Bool, String, String) -> Void)?
@@ -153,6 +161,12 @@ public final class RemoteSession {
             guard let user else { return }
             let session = Unmanaged<RemoteSession>.fromOpaque(user).takeUnretainedValue()
             DispatchQueue.main.async { session.onRemoteFiles?() }
+        }
+        callbacks.log = { user, level, function, text in
+            guard let user, let function, let text, let level = SessionLogLevel(rawValue: Int32(level.rawValue)) else { return }
+            let session = Unmanaged<RemoteSession>.fromOpaque(user).takeUnretainedValue()
+            let source = String(cString: function), message = String(cString: text)
+            DispatchQueue.main.async { session.onLog?(level, source, message) }
         }
         callbacks.ended = { user, wasConnected, errorName, errorText in
             guard let user else { return }

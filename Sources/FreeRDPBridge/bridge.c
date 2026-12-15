@@ -34,6 +34,7 @@
 #include <winpr/string.h>
 #include <winpr/synch.h>
 #include <winpr/user.h>
+#include <winpr/wlog.h>
 
 #define CREDENTIAL_CAPACITY 512
 
@@ -707,16 +708,45 @@ static BOOL client_new(freerdp* instance, rdpContext* context) {
     return TRUE;
 }
 
+// MARK: - FreeRDP's log
+
+// FreeRDP has one log for the whole process and does not say which session a line is about. The
+// session whose thread is logging is kept here, so a line can be handed to the session it
+// belongs to. Lines from FreeRDP's other threads belong to nobody and only go to standard error.
+static _Thread_local ErgoRDPSession* loggingSession = NULL;
+
+static BOOL log_message(const wLogMessage* message) {
+    const char* text = message->TextString ? message->TextString : "";
+    // Standard error still gets every line, as it did before the log was routed through here.
+    fprintf(stderr, "%s%s\n", message->PrefixString ? message->PrefixString : "", text);
+    ErgoRDPSession* session = loggingSession;
+    if (session && session->callbacks.log && message->Level >= WLOG_INFO && message->Level <= WLOG_ERROR) {
+        session->callbacks.log(session->callbacks.user, (ErgoRDPLogLevel)message->Level,
+                               message->FunctionName ? message->FunctionName : "", text);
+    }
+    return TRUE;
+}
+
+static void route_log(void) {
+    static wLogCallbacks callbacks = { .message = log_message };
+    wLog* root = WLog_GetRoot();
+    if (!root || !WLog_SetLogAppenderType(root, WLOG_APPENDER_CALLBACK)) return;
+    wLogAppender* appender = WLog_GetLogAppender(root);
+    if (appender) (void)WLog_ConfigureAppender(appender, "callbacks", &callbacks);
+}
+
 // MARK: - Session thread
 
 static void* session_main(void* argument) {
     ErgoRDPSession* session = argument;
+    loggingSession = session;
     rdpContext* context = session->context;
     freerdp* instance = context->instance;
     bool wasConnected = false;
     UINT32 error = 0;
 
     if (freerdp_client_start(context) != 0) {
+        loggingSession = NULL;
         session->callbacks.ended(session->callbacks.user, false, "CLIENT_START_FAILED", "FreeRDP could not start.");
         return NULL;
     }
@@ -756,6 +786,8 @@ static void* session_main(void* argument) {
 
     const char* name = error ? freerdp_get_last_error_name(error) : "";
     const char* text = error ? freerdp_get_last_error_string(error) : "";
+    // `ended` is the last callback, so nothing may be logged to the session after it.
+    loggingSession = NULL;
     session->callbacks.ended(session->callbacks.user, wasConnected, name ? name : "", text ? text : "");
     return NULL;
 }
@@ -788,6 +820,9 @@ static void free_session(ErgoRDPSession* session) {
 
 ErgoRDPSession* ergordp_session_start(const char* const* arguments, int count, const ErgoRDPCallbacks* callbacks,
                                       bool fileClipboard) {
+    static pthread_once_t logRouted = PTHREAD_ONCE_INIT;
+    pthread_once(&logRouted, route_log);
+
     ErgoRDPSession* session = calloc(1, sizeof(ErgoRDPSession));
     if (!session) return NULL;
     session->callbacks = *callbacks;

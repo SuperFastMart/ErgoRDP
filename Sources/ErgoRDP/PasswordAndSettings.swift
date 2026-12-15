@@ -289,6 +289,7 @@ struct GeneralSettings: View {
     @AppStorage("shareClipboard") private var shareClipboard = true
     @AppStorage("fileClipboard") private var fileClipboard = false
     @AppStorage("askNewCertificates") private var askNewCertificates = false
+    @AppStorage("connectionDetails") private var connectionDetails = true
 
     var body: some View {
         Form {
@@ -329,6 +330,12 @@ struct GeneralSettings: View {
             Section("Display") {
                 Toggle("Use the full resolution of Retina displays", isOn: $fullResolution)
                 Text("Turn off if a server shows everything very small.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            Section("Troubleshooting") {
+                Toggle("Show FreeRDP’s messages in the connection log", isOn: $connectionDetails)
+                Text("A server’s connection log then lists each thing FreeRDP reported while connecting, such as the address it could not reach. Useful when a connection fails and the reason is not clear.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }

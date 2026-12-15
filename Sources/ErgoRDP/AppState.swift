@@ -18,6 +18,10 @@ struct SessionInfo {
     /// Identifies this attempt, so a late report from an earlier one is ignored.
     var pid: Int32
     var log: [String] = []
+    /// What FreeRDP logged while connecting, kept to work out why a connection failed.
+    var engineLines: [ConnectionDiagnosis.Line] = []
+    /// The gateway this attempt may go through, so a failure to reach it can be named as such.
+    var gatewayHost: String?
     var authFailure: String?
     var lastError: String?
     /// Set when the user asked for the disconnect, so it is not reported as a failure.
@@ -898,6 +902,9 @@ final class AppState: ObservableObject {
         }
         remote.onRemoteClipboard = { [weak self] text in self?.received(.text(text), from: id) }
         remote.onRemoteFiles = { [weak self] in self?.received(.files, from: id) }
+        remote.onLog = { [weak self] level, function, text in
+            self?.engineLogged(id, token: token, level: level, line: .init(function: function, text: text), hiding: password)
+        }
         remote.onEnded = { [weak self, weak view] _, errorName, errorText in
             view?.isConnected = false
             self?.embeddedEnded(id, token: token, errorName: errorName, errorText: errorText)
@@ -913,6 +920,7 @@ final class AppState: ObservableObject {
 
         var info = SessionInfo(title: server.title, accountKey: logon?.accountKey, state: .connecting, pid: token)
         info.log = ["embedded: " + FreeRDPCommand.redacted(arguments).joined(separator: " ")]
+        if let gateway = server.effective(\.gateway)?.value, gateway.enabled { info.gatewayHost = gateway.hostName }
         sessions[id] = info
         embedded[id] = (remote, view)
         trace(id)
@@ -926,6 +934,37 @@ final class AppState: ObservableObject {
         startClipboardSharing()
     }
 
+    /// Whether a server's connection log also shows what FreeRDP itself reported. On unless
+    /// turned off in Settings.
+    private var showsConnectionDetails: Bool {
+        let defaults = UserDefaults.standard
+        return defaults.object(forKey: "connectionDetails") == nil || defaults.bool(forKey: "connectionDetails")
+    }
+
+    /// FreeRDP logged something about a session.
+    private func engineLogged(_ id: UUID, token: Int32, level: SessionLogLevel, line: ConnectionDiagnosis.Line, hiding password: String?) {
+        guard var info = sessions[id], info.pid == token, ConnectionDiagnosis.isWorthShowing(line) else { return }
+        var changed = false
+        // Why a connection failed is in what was logged before it was made.
+        if info.state == .connecting, info.engineLines.count < 200 {
+            info.engineLines.append(line)
+            changed = true
+        }
+        if showsConnectionDetails {
+            let name: String
+            switch level {
+            case .info: name = "info"
+            case .warning: name = "warning"
+            case .error: name = "error"
+            }
+            info.log.append(ConnectionDiagnosis.logText(level: name, line, hiding: password))
+            // A long session must not grow the log without end: keep its first line and the newest.
+            if info.log.count > 400 { info.log.removeSubrange(1...100) }
+            changed = true
+        }
+        if changed { sessions[id] = info }
+    }
+
     private func embeddedEnded(_ id: UUID, token: Int32, errorName: String, errorText: String) {
         guard var info = sessions[id], info.pid == token else { return }
         embedded[id] = nil
@@ -937,6 +976,9 @@ final class AppState: ObservableObject {
             if let key = info.accountKey { gate.refuse(account: key) }
         } else if errorName == "ERRCONNECT_SECURITY_NEGO_CONNECT_FAILED" {
             info.lastError = "This server did not offer Network Level Authentication (NLA). ErgoRDP only signs in with NLA: without it, the password would be handed to whatever answers at the server’s address."
+        } else if let reason = ConnectionDiagnosis.reason(errorName: errorName, lines: info.engineLines, gatewayHost: info.gatewayHost) {
+            // Which machine could not be reached and why, instead of FreeRDP's "The connection failed."
+            info.lastError = reason
         } else if !errorText.isEmpty {
             info.lastError = errorText
         }

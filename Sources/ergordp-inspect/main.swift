@@ -139,8 +139,21 @@ func captureFrame(to path: String, arguments: [String]) -> Never {
         if case .image(_, let width, let height, _, _) = pointer { print("pointer image: \(width)x\(height)") }
     }
     session.onRemoteClipboard = { print("remote clipboard: \($0.count) characters") }
+    // What the app would show for a connection that fails: the lines FreeRDP logged to the
+    // session, and the reason worked out from them.
+    var logged: [ConnectionDiagnosis.Line] = []
+    let gateway = arguments.first { $0.hasPrefix("/gateway:g:") }
+        .map { String($0.dropFirst("/gateway:g:".count).prefix { $0 != "," }) }
+    session.onLog = { _, function, text in
+        let line = ConnectionDiagnosis.Line(function: function, text: text)
+        if ConnectionDiagnosis.isWorthShowing(line) { logged.append(line) }
+    }
     session.onEnded = { wasConnected, name, text in
         print("ended: wasConnected=\(wasConnected) error=\(name.isEmpty ? "none" : name) \(text)")
+        print("logged to the session: \(logged.count) lines")
+        if let reason = ConnectionDiagnosis.reason(errorName: name, lines: logged, gatewayHost: gateway) {
+            print("reason: \(reason)")
+        }
         finished = true
     }
     // Test use only: accept whatever certificate the test server presents, for this session.
