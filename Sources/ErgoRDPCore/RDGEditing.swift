@@ -190,7 +190,8 @@ public extension RDGNode {
                 logon = .custom(userName: userName, domain: gateway.domain ?? "")
             }
             server.addSettings("gatewaySettings", children)
-            server.gateway = GatewaySettings(enabled: true, hostName: gateway.hostName, logon: logon)
+            server.gateway = GatewaySettings(
+                enabled: true, hostName: gateway.hostName, logon: logon, bypassLocal: gateway.bypassLocal)
         }
         if !rdp.redirectClipboard {
             server.addSettings("localResources", [XMLElement(name: "redirectClipboard", stringValue: "False")])

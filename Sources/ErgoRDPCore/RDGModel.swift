@@ -39,11 +39,15 @@ public struct GatewaySettings: Equatable {
     public var enabled: Bool
     public var hostName: String
     public var logon: LogonSource?
+    /// "Bypass for local addresses": try the server directly first, and go through the gateway
+    /// only when that fails. Off: always through the gateway.
+    public var bypassLocal: Bool
 
-    public init(enabled: Bool, hostName: String, logon: LogonSource? = nil) {
+    public init(enabled: Bool, hostName: String, logon: LogonSource? = nil, bypassLocal: Bool = false) {
         self.enabled = enabled
         self.hostName = hostName
         self.logon = logon
+        self.bypassLocal = bypassLocal
     }
 }
 

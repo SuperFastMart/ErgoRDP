@@ -284,6 +284,33 @@ private func server(_ file: RDGNode, _ address: String) throws -> RDGNode {
         let node = try server(file, "198.51.100.5")
         let args = FreeRDPCommand.arguments(for: node, logon: node.resolveLogon().logon, password: "x")
         #expect(args.contains("/gateway:g:gw.example.com"))
+        #expect(node.effective(\.gateway)?.value.bypassLocal == false)
+    }
+
+    @Test func gatewayBypassedForLocalAddressesTriesTheServerDirectlyFirst() throws {
+        let xml = """
+            <RDCMan programVersion="2.93" schemaVersion="3"><file>
+              <properties><name>Bypass</name></properties>
+              <group>
+                <properties><name>Office</name></properties>
+                <gatewaySettings inherit="None">
+                  <enabled>True</enabled>
+                  <hostName>gw.example.com</hostName>
+                  <localBypass>True</localBypass>
+                </gatewaySettings>
+                <server><properties><name>inside.example</name></properties></server>
+              </group>
+            </file></RDCMan>
+            """
+        let file = try RDGParser.parse(data: Data(xml.utf8))
+        let node = try server(file, "inside.example")
+        #expect(node.effective(\.gateway)?.value.bypassLocal == true)
+        let args = FreeRDPCommand.arguments(for: node, logon: nil, password: nil)
+        #expect(args.contains("/gateway:g:gw.example.com,usage-method:detect"))
+
+        let always = RDGNode(kind: .server, name: "host")
+        always.gateway = GatewaySettings(enabled: true, hostName: "gw.example.com")
+        #expect(FreeRDPCommand.arguments(for: always, logon: nil, password: nil).contains("/gateway:g:gw.example.com"))
     }
 
     @Test func noLogonMeansNoCredentialArguments() throws {
@@ -956,6 +983,7 @@ private func rdp(_ lines: String...) throws -> RDPFile {
             #expect(imported.resolveLogon().logon?.account == "CORP\\admin")
             #expect(imported.gateway?.enabled == true)
             #expect(imported.gateway?.hostName == "gateway.example.com")
+            #expect(imported.gateway?.bypassLocal == true)
             #expect(imported.resolveGatewayLogon()?.account == "EDGE\\gw-admin")
             #expect(imported.localResources == nil)
 
@@ -974,7 +1002,7 @@ private func rdp(_ lines: String...) throws -> RDPFile {
         let arguments = FreeRDPCommand.arguments(
             for: try server(file, "app01.example.com"), logon: ResolvedLogon(userName: "admin", domain: "CORP"), password: "x")
         #expect(arguments.contains("/v:app01.example.com:3390"))
-        #expect(arguments.contains("/gateway:g:gateway.example.com,u:gw-admin,d:EDGE"))
+        #expect(arguments.contains("/gateway:g:gateway.example.com,u:gw-admin,d:EDGE,usage-method:detect"))
         #expect(arguments.contains("/sec:nla"))
     }
 

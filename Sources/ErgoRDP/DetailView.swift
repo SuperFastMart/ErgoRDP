@@ -133,7 +133,14 @@ struct ServerDetail: View {
                 if let gateway = server.effective(\.gateway)?.value, gateway.enabled, !gateway.hostName.isEmpty {
                     GridRow {
                         FieldName("Gateway")
-                        Text(gateway.hostName).font(.body.monospaced())
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(gateway.hostName).font(.body.monospaced())
+                            if gateway.bypassLocal {
+                                Text("Used only when the server cannot be reached directly")
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
                     }
                 }
                 if server.effective(\.connection)?.value.connectToConsole == true {
